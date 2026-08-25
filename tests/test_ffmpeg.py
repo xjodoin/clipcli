@@ -1,7 +1,17 @@
 from pathlib import Path
 
+from dataclasses import dataclass
+
 from clipcli import ffmpeg
 from clipcli.models import ClipPlan
+
+
+@dataclass
+class _Completed:
+    """Stand-in for subprocess.CompletedProcess in ffmpeg.run fakes."""
+
+    stdout: str = ""
+    stderr: str = ""
 
 
 def test_render_clip_builds_vertical_ffmpeg_command(monkeypatch, tmp_path: Path) -> None:
@@ -237,3 +247,70 @@ def test_mix_sound_bed_ducks_background_under_voice(monkeypatch, tmp_path: Path)
     assert "volume=0.0550" in filter_complex
     assert "amix=inputs=2:duration=first" in filter_complex
     assert command[command.index("-c:v") + 1] == "copy"
+
+
+def test_detect_black_bars_returns_a_crop_for_a_padded_frame(monkeypatch) -> None:
+    def fake_run(command, timeout=None):
+        if command[0] == "ffprobe":
+            return _Completed(stdout="1920x1080\n")
+        return _Completed(stderr="crop=1920:1072:0:4\ncrop=1920:1072:0:4\n")
+
+    monkeypatch.setattr(ffmpeg, "run", fake_run)
+
+    assert ffmpeg.detect_black_bars(Path("generated.mp4")) == "crop=1920:1072:0:4"
+
+
+def test_detect_black_bars_ignores_a_clean_frame(monkeypatch) -> None:
+    def fake_run(command, timeout=None):
+        if command[0] == "ffprobe":
+            return _Completed(stdout="1920x1080\n")
+        return _Completed(stderr="crop=1920:1080:0:0\n")
+
+    monkeypatch.setattr(ffmpeg, "run", fake_run)
+
+    assert ffmpeg.detect_black_bars(Path("screen.mp4")) is None
+
+
+def test_detect_black_bars_refuses_to_throw_away_picture(monkeypatch) -> None:
+    def fake_run(command, timeout=None):
+        if command[0] == "ffprobe":
+            return _Completed(stdout="1920x1080\n")
+        # A dark scene can make cropdetect propose a drastic crop; that's not a bar.
+        return _Completed(stderr="crop=960:540:480:270\n")
+
+    monkeypatch.setattr(ffmpeg, "run", fake_run)
+
+    assert ffmpeg.detect_black_bars(Path("dark.mp4")) is None
+
+
+def test_detect_black_bars_survives_a_probe_failure(monkeypatch) -> None:
+    def boom(command, timeout=None):
+        raise ffmpeg.FfmpegError("no such file")
+
+    monkeypatch.setattr(ffmpeg, "run", boom)
+
+    assert ffmpeg.detect_black_bars(Path("missing.mp4")) is None
+
+
+def test_render_video_segment_trims_detected_bars(monkeypatch, tmp_path: Path) -> None:
+    captured = {}
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: captured.update(command=command))
+    monkeypatch.setattr(ffmpeg, "detect_black_bars", lambda clip, **kwargs: "crop=1920:1072:0:4")
+
+    ffmpeg.render_video_segment(
+        Path("generated.mp4"), tmp_path / "seg.mp4", duration=4.0, trim_bars=True
+    )
+
+    filters = captured["command"][captured["command"].index("-vf") + 1]
+    # The bar crop must come first, before the frame is scaled to fill.
+    assert filters.startswith("crop=1920:1072:0:4,")
+
+
+def test_render_video_segment_skips_bar_detection_by_default(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: None)
+    monkeypatch.setattr(
+        ffmpeg, "detect_black_bars",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not probe unless asked")),
+    )
+
+    ffmpeg.render_video_segment(Path("screen.mp4"), tmp_path / "seg.mp4", duration=4.0)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 import wave
 from dataclasses import dataclass
@@ -9,8 +10,14 @@ from typing import Literal
 
 from . import ffmpeg
 
-DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview"
 DEFAULT_TTS_VOICE = "Charon"
+
+# Roughly 145 words per minute — the pace an unhurried corporate narrator keeps.
+WORDS_PER_SECOND = 2.4
+# Past this multiple of the expected length, a take is repeating itself or
+# reading its own direction rather than merely being slow.
+MAX_TAKE_OVERRUN = 1.7
 
 VoiceoverProvider = Literal["chatterbox", "gemini", "say"]
 
@@ -37,8 +44,16 @@ def synthesize_voiceover_lines(
     exaggeration: float = 0.5,
     model: str = DEFAULT_TTS_MODEL,
     api_key: str | None = None,
+    pace_wpm: float | None = None,
 ) -> list[VoiceoverLine]:
-    """Synthesize one WAV file per voiceover line and return measured durations."""
+    """Synthesize one WAV file per voiceover line and return measured durations.
+
+    `pace_wpm` retimes each take toward a target words-per-minute. TTS providers
+    give no rate control, and a narrator that drifts to 100 wpm stretches every
+    scene it narrates, so a montage written for 75 seconds lands at two minutes.
+    Retiming is capped (see `_retime_to_pace`) so a slow take is tightened, never
+    chipmunked.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     chatterbox = _load_chatterbox(language) if provider == "chatterbox" else None
     results: list[VoiceoverLine] = []
@@ -50,7 +65,7 @@ def synthesize_voiceover_lines(
         # Reuse a previously synthesized take when the line is unchanged, so
         # re-renders (e.g. swapping a scene asset) don't re-bill every TTS call.
         cache_key = output.with_suffix(".txt")
-        signature = f"{provider}|{voice}|{style}|{language}|{model}|{exaggeration}|{cleaned}"
+        signature = f"{provider}|{voice}|{style}|{language}|{model}|{exaggeration}|{pace_wpm}|{cleaned}"
         if output.exists() and cache_key.exists() and cache_key.read_text() == signature:
             results.append(VoiceoverLine(text=cleaned, path=output, duration=ffmpeg.probe_duration(output)))
             continue
@@ -69,6 +84,8 @@ def synthesize_voiceover_lines(
             _say_tts(cleaned, output, voice=voice)
         else:
             raise VoiceoverError(f"Unsupported voiceover provider: {provider}")
+        if pace_wpm:
+            _retime_to_pace(output, cleaned, target_wpm=pace_wpm)
         cache_key.write_text(signature)
         results.append(VoiceoverLine(text=cleaned, path=output, duration=ffmpeg.probe_duration(output)))
     return results
@@ -164,7 +181,7 @@ def _gemini_tts(
     style: str | None,
     model: str,
     api_key: str | None,
-    attempts: int = 3,
+    attempts: int = 5,
 ) -> Path:
     try:
         from google import genai
@@ -177,7 +194,12 @@ def _gemini_tts(
         raise VoiceoverError("Set GEMINI_API_KEY or GOOGLE_API_KEY to use Gemini voiceover.")
 
     client = genai.Client(api_key=api_key)
-    contents = f"{style.strip().rstrip(':.')}: {text}" if style else text
+    # Style steering differs by model generation: 2.5 accepts a prose direction
+    # prefixed to the line, while 3.x TTS rejects a long one by returning no
+    # candidates at all (and does not accept a system instruction). Rather than
+    # branch on model names, try the full direction, then a condensed one, then
+    # the bare line — each is a valid read, just with less steering.
+    prompts = _style_ladder(text, style)
     config = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
         speech_config=types.SpeechConfig(
@@ -188,17 +210,120 @@ def _gemini_tts(
     )
     last_error: Exception | None = None
     for attempt in range(attempts):
+        # Shed style as attempts go on, so a direction the model won't take
+        # doesn't cost the whole line.
+        contents = prompts[min(attempt, len(prompts) - 1)]
         try:
             response = client.models.generate_content(model=model, contents=contents, config=config)
             audio = _inline_audio(response)
             if audio:
                 _write_pcm_wav(audio, output)
-                return output
-            last_error = VoiceoverError("Gemini TTS returned no audio data.")
+                overrun = _overrun_ratio(output, text)
+                if overrun is None or overrun <= MAX_TAKE_OVERRUN or attempt == attempts - 1:
+                    if overrun is not None and overrun > MAX_TAKE_OVERRUN:
+                        print(
+                            f"[tts] Take runs {overrun:.1f}x the expected length after "
+                            f"{attempts} attempts; using it anyway: {text[:50]!r}",
+                            file=sys.stderr,
+                        )
+                    return output
+                # Far too long for the words in it: the model either repeated the
+                # line or read the style direction aloud. Both are unusable, and
+                # both go away on a retry with less direction.
+                last_error = VoiceoverError(
+                    f"Gemini TTS take ran {overrun:.1f}x the expected length."
+                )
+            else:
+                last_error = VoiceoverError("Gemini TTS returned no audio data.")
         except Exception as exc:  # provider/network errors are retryable
             last_error = exc
-        time.sleep(1.5 * (attempt + 1))
-    raise VoiceoverError(f"Gemini TTS failed for line: {text[:60]!r}") from last_error
+        # A montage synthesizes every line back to back, which walks straight into
+        # the per-minute TTS quota. Rate limits need a real cool-off, not the
+        # couple of seconds that suffices for a blip.
+        if attempt == attempts - 1:
+            break  # no point sleeping before giving up
+        throttled = _is_rate_limit(last_error)
+        base = 8.0 if throttled else 1.5
+        time.sleep(min(60.0, base * (2**attempt if throttled else attempt + 1)))
+    raise VoiceoverError(
+        f"Gemini TTS failed for line: {text[:60]!r} ({last_error})"
+    ) from last_error
+
+
+# How far a take may be retimed before the ear hears the speed-up rather than a
+# brisker read. Past about 1.15x the narration audibly lurches, which is worse
+# than a montage that runs a little long.
+MIN_PACE_TEMPO = 0.9
+MAX_PACE_TEMPO = 1.15
+
+
+def _retime_to_pace(take: Path, text: str, *, target_wpm: float) -> Path:
+    """Nudge a take toward `target_wpm` with ffmpeg's pitch-preserving atempo."""
+    words = len(text.split())
+    if words < 3:
+        return take
+    try:
+        actual = ffmpeg.probe_duration(take)
+    except Exception:
+        return take
+    if actual <= 0:
+        return take
+    wanted = words / (target_wpm / 60.0)
+    if wanted <= 0:
+        return take
+    tempo = min(MAX_PACE_TEMPO, max(MIN_PACE_TEMPO, actual / wanted))
+    if abs(tempo - 1.0) < 0.04:
+        return take
+    retimed = take.with_name(f"{take.stem}-paced.wav")
+    ffmpeg.run(
+        ["ffmpeg", "-y", "-i", str(take), "-filter:a", f"atempo={tempo:.4f}", str(retimed)],
+        timeout=300,
+    )
+    retimed.replace(take)
+    return take
+
+
+def _overrun_ratio(take: Path, text: str) -> float | None:
+    """How many times longer the take is than the words in it justify.
+
+    Gemini TTS occasionally repeats a line, or speaks the style direction out
+    loud; either way the take runs far past what the script needs. Duration is
+    the cheap signal for both, and clipcli times scenes off that duration, so a
+    bad take would silently stretch the edit as well as sound wrong.
+    """
+    words = len(text.split())
+    if words < 3:
+        return None
+    try:
+        actual = ffmpeg.probe_duration(take)
+    except Exception:
+        return None
+    expected = words / WORDS_PER_SECOND + 0.6  # + a beat of natural head/tail air
+    return actual / expected if expected > 0 else None
+
+
+def _style_ladder(text: str, style: str | None) -> list[str]:
+    """Progressively less-steered renditions of one line, most-styled first."""
+    if not style or not style.strip():
+        return [text]
+    direction = " ".join(style.split()).rstrip(":.")
+    ladder = [f"{direction}: {text}"]
+    # First sentence only — usually the tone, minus the pacing and don't-dos.
+    condensed = direction.split(". ")[0].strip()
+    if condensed and condensed != direction:
+        ladder.append(f"{condensed}: {text}")
+    ladder.append(text)
+    return ladder
+
+
+def _is_rate_limit(error: Exception | None) -> bool:
+    if error is None:
+        return False
+    status = getattr(error, "code", None) or getattr(error, "status_code", None)
+    if status == 429:
+        return True
+    text = str(error).lower()
+    return "429" in text or "resource_exhausted" in text or "quota" in text or "rate limit" in text
 
 
 def _inline_audio(response: object) -> bytes | None:

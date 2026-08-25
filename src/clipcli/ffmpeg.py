@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import base64
@@ -62,6 +63,62 @@ def probe_duration(path: Path) -> float:
     )
     data = json.loads(result.stdout)
     return float(data["format"]["duration"])
+
+
+def probe_has_audio(path: Path) -> bool:
+    result = run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ]
+    )
+    return bool(result.stdout.strip())
+
+
+def extract_scene_audio(clip: Path, output: Path, *, duration: float) -> Path:
+    """Pull a generated scene's own soundtrack, looped and trimmed like its picture.
+
+    Omni generates diegetic audio with every clip — keys clicking, room tone,
+    the whoosh of a camera move. Kept at a low level under the narration it is
+    what separates a commercial from a slideshow. Each clip is loudness-matched
+    here so one noisy scene doesn't set the level for the whole layer.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fade_out = min(0.35, duration / 4)
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(clip),
+            "-t",
+            f"{max(0.1, duration):.3f}",
+            "-vn",
+            "-af",
+            "loudnorm=I=-18:TP=-2.0:LRA=11,aresample=48000,"
+            "afade=t=in:st=0:d=0.15,"
+            f"afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(output),
+        ],
+        timeout=1800,
+    )
+    return output
 
 
 def extract_audio(source: Path, output: Path, *, sample_rate: int = 16000) -> Path:
@@ -410,28 +467,45 @@ def render_video_segment(
     duration: float,
     mode: OutputMode = "original",
     crop_x: float | None = None,
+    start: float = 0.0,
+    speed: float = 1.0,
+    trim_bars: bool = False,
     fps: int = 30,
     crf: int = 18,
     preset: str = "medium",
 ) -> Path:
-    """Fit a generated clip (e.g. SeedDance b-roll) into a silent montage shot.
+    """Fit a generated or recorded clip into a silent montage shot.
 
     The clip is looped if shorter than the scene, framed to the montage size,
-    and stripped of audio so it crossfades like any other segment.
+    and stripped of audio so it crossfades like any other segment. `start`
+    trims the head (useful for screen recordings that open on a blank frame)
+    and `speed` retimes it, so a leisurely capture can fill a tight shot.
+    `trim_bars` first crops off any letterbox the generator padded on.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
+    filters = []
+    if trim_bars:
+        bars = detect_black_bars(clip)
+        if bars:
+            filters.append(bars)
+    filters.append(_montage_frame_filter(mode, crop_x=crop_x))
+    if abs(speed - 1.0) > 1e-3:
+        filters.append(f"setpts={1.0 / speed:.6f}*PTS")
+    filters.extend([f"fps={fps}", "format=yuv420p"])
+    seek = ["-ss", f"{start:.3f}"] if start > 0 else []
     run(
         [
             "ffmpeg",
             "-y",
             "-stream_loop",
             "-1",
+            *seek,
             "-i",
             str(clip),
             "-t",
             f"{max(0.1, duration):.3f}",
             "-vf",
-            f"{_montage_frame_filter(mode, crop_x=crop_x)},fps={fps},format=yuv420p",
+            ",".join(filters),
             "-an",
             "-c:v",
             "libx264",
@@ -552,15 +626,24 @@ def mix_voiceover_music(
     *,
     music: Path | None = None,
     duration: float,
-    music_volume: float = 0.30,
+    music_volume: float = 0.50,
+    ambience: list[tuple[Path, float]] | None = None,
+    ambience_volume: float = 0.18,
 ) -> Path:
-    """Mix offset voiceover lines and a ducked music bed under a silent montage."""
+    """Mix offset voiceover lines and a ducked music bed under a silent montage.
+
+    `ambience` is a third layer: each scene's own generated soundtrack, placed
+    at its montage offset and ducked under the narration with the music.
+    """
+    ambience = ambience or []
     output.parent.mkdir(parents=True, exist_ok=True)
     command = ["ffmpeg", "-y", "-i", str(video)]
     for path, _offset in voiceover:
         command.extend(["-i", str(path)])
     if music is not None:
         command.extend(["-stream_loop", "-1", "-i", str(music)])
+    for path, _offset in ambience:
+        command.extend(["-i", str(path)])
 
     filters: list[str] = []
     vo_labels: list[str] = []
@@ -594,16 +677,54 @@ def mix_voiceover_music(
             f"volume={bed_volume:.4f}[bed]"
         )
 
-    if vo_labels and music is not None:
+    if ambience:
+        amb_labels: list[str] = []
+        first_amb = len(voiceover) + (2 if music is not None else 1)
+        for index, (_path, offset) in enumerate(ambience):
+            delay_ms = max(0, int(round(offset * 1000)))
+            label = f"amb{index + 1}"
+            filters.append(
+                f"[{first_amb + index}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f"adelay={delay_ms}|{delay_ms}[{label}]"
+            )
+            amb_labels.append(f"[{label}]")
+        joined = "".join(amb_labels)
+        mix = (
+            f"amix=inputs={len(amb_labels)}:duration=longest:normalize=0,"
+            if len(amb_labels) > 1
+            else ""
+        )
+        amb_gain = min(1.0, max(0.0, ambience_volume))
+        filters.append(
+            f"{joined}{mix}apad=whole_dur={duration:.3f},atrim=0:{duration:.3f},"
+            f"volume={amb_gain:.4f}[amb]"
+        )
+
+    # The background is everything under the narration: music bed, scene
+    # ambience, or both merged so a single duck keeps the VO on top.
+    background: str | None = None
+    if music is not None and ambience:
+        filters.append("[bed][amb]amix=inputs=2:duration=longest:normalize=0[bg]")
+        background = "bg"
+    elif music is not None:
+        background = "bed"
+    elif ambience:
+        background = "amb"
+
+    if vo_labels and background is not None:
         filters.append("[vomix]asplit=2[vokey][vomain]")
         filters.append(
-            "[bed][vokey]sidechaincompress=threshold=0.05:ratio=4:attack=20:release=500[ducked]"
+            # Ratio 4 pushed the bed under the noise floor: normalised to -16 LUFS,
+            # then cut by music_volume, then ducked that hard, it stopped being
+            # audible at all. 2.5 keeps the bed present under the narration, which
+            # is the point of having one.
+            f"[{background}][vokey]sidechaincompress=threshold=0.06:ratio=2.5:attack=20:release=400[ducked]"
         )
         filters.append("[vomain][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
     elif vo_labels:
         filters.append("[vomix]alimiter=limit=0.95[aout]")
-    elif music is not None:
-        filters.append("[bed]alimiter=limit=0.95[aout]")
+    elif background is not None:
+        filters.append(f"[{background}]alimiter=limit=0.95[aout]")
     else:
         raise FfmpegError("Nothing to mix: provide voiceover lines, music, or both.")
 
@@ -630,6 +751,66 @@ def mix_voiceover_music(
     )
     run(command, timeout=3600)
     return output
+
+
+def detect_black_bars(clip: Path, *, probe_seconds: float = 3.0, skip: float = 1.0) -> str | None:
+    """Return a `crop=` filter for a clip's letterbox, or None if it has none.
+
+    Generators often return a frame a few pixels shy of the nominal size —
+    e.g. 1920x1072 padded into 1920x1080 — and those thin black edges
+    survive a scale-to-fill, showing as lines across the finished montage.
+    """
+    try:
+        result = run(
+            [
+                "ffmpeg", "-hide_banner",
+                "-ss", f"{skip:.2f}",
+                "-t", f"{probe_seconds:.2f}",
+                "-i", str(clip),
+                "-vf", "cropdetect=24:2:0",
+                "-f", "null", "-",
+            ],
+            timeout=120,
+        )
+    except Exception:
+        return None
+    crops = re.findall(r"crop=(\d+:\d+:\d+:\d+)", (result.stderr or "") + (result.stdout or ""))
+    if not crops:
+        return None
+    width, height, x, y = (int(part) for part in crops[-1].split(":"))
+    if width <= 0 or height <= 0:
+        return None
+    # Ignore a detection that would throw away real picture; only trim edges.
+    probe = probe_dimensions(clip)
+    if probe is None:
+        return None
+    source_width, source_height = probe
+    if width < source_width * 0.8 or height < source_height * 0.8:
+        return None
+    if width == source_width and height == source_height:
+        return None
+    return f"crop={width}:{height}:{x}:{y}"
+
+
+def probe_dimensions(path: Path) -> tuple[int, int] | None:
+    try:
+        result = run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0:s=x",
+                str(path),
+            ],
+            timeout=60,
+        )
+    except Exception:
+        return None
+    try:
+        width, height = ((result.stdout or "").strip().splitlines() or [""])[0].split("x")
+        return int(width), int(height)
+    except (ValueError, IndexError):
+        return None
 
 
 def montage_dimensions(mode: OutputMode) -> tuple[int, int]:

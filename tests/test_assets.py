@@ -108,7 +108,7 @@ def test_render_scene_segment_uses_image_for_asset_scenes(monkeypatch, tmp_path:
     monkeypatch.setattr(ffmpeg, "render_image_segment", fake_image_segment)
     monkeypatch.setattr(ffmpeg, "render_montage_segment", forbid_montage)
     monkeypatch.setattr(
-        promo, "_resolve_asset", lambda asset, index, work_dir: tmp_path / "assets" / "01.png"
+        promo, "_resolve_asset", lambda asset, index, work_dir, style="": tmp_path / "assets" / "01.png"
     )
 
     scene = PromoScene(start=0.0, end=5.0, vo="x", asset=PromoAsset(kind="logo", value="greybox.ca"))
@@ -150,7 +150,7 @@ def test_resolve_video_asset_seeds_image_to_video(monkeypatch, tmp_path: Path) -
     monkeypatch.setattr(promo.ffmpeg, "compact_image_data_uri", fake_compact)
 
     asset = PromoAsset(kind="video", value="slow cinematic push-in", image=str(seed))
-    output = promo._resolve_video_asset(asset, 4, tmp_path / "work", "original")
+    output = promo._resolve_video_asset(asset, 4, tmp_path / "work", "original", "seedance")
 
     assert output == tmp_path / "work" / "assets" / "04.mp4"
     assert captured["ratio"] == "16:9"
@@ -167,9 +167,10 @@ def test_resolve_video_asset_caches(monkeypatch, tmp_path: Path) -> None:
     existing.write_bytes(b"CACHED")
 
     def forbid_client(*args, **kwargs):
-        raise AssertionError("cached SeedDance clip must not regenerate")
+        raise AssertionError("a cached clip must not regenerate")
 
     monkeypatch.setattr(promo, "SeedDanceClient", forbid_client)
+    monkeypatch.setattr(promo, "OmniClient", forbid_client)
     asset = PromoAsset(kind="video", value="motion")
 
     assert promo._resolve_video_asset(asset, 4, tmp_path / "work", "vertical") == existing
@@ -178,14 +179,14 @@ def test_resolve_video_asset_caches(monkeypatch, tmp_path: Path) -> None:
 def test_render_scene_segment_uses_video_for_video_assets(monkeypatch, tmp_path: Path) -> None:
     captured = {}
 
-    def fake_video_segment(clip, output, *, duration, mode, crop_x):
+    def fake_video_segment(clip, output, *, duration, mode, crop_x, **kwargs):
         captured["clip"] = clip
         captured["duration"] = duration
         return output
 
     monkeypatch.setattr(ffmpeg, "render_video_segment", fake_video_segment)
     monkeypatch.setattr(
-        promo, "_resolve_video_asset", lambda asset, index, work_dir, mode: tmp_path / "assets" / "01.mp4"
+        promo, "_resolve_video_asset", lambda *a, **k: tmp_path / "assets" / "01.mp4"
     )
     monkeypatch.setattr(
         ffmpeg, "render_montage_segment",
@@ -207,7 +208,7 @@ def test_video_asset_falls_back_to_seed_still_on_failure(monkeypatch, tmp_path: 
     seed.write_bytes(b"PNG")
     captured = {}
 
-    def boom(asset, index, work_dir, mode):
+    def boom(*args, **kwargs):
         raise RuntimeError("User is locked. Reason: Exhausted balance.")
 
     def fake_image_segment(image, output, *, duration, mode, fit, **kwargs):
@@ -236,7 +237,7 @@ def test_video_asset_falls_back_to_seed_still_on_failure(monkeypatch, tmp_path: 
 
 
 def test_video_asset_without_seed_reraises_on_failure(monkeypatch, tmp_path: Path) -> None:
-    def boom(asset, index, work_dir, mode):
+    def boom(*args, **kwargs):
         raise RuntimeError("network down")
 
     monkeypatch.setattr(promo, "_resolve_video_asset", boom)
@@ -300,3 +301,31 @@ def test_render_image_segment_card_without_accent(monkeypatch, tmp_path: Path) -
     )
 
     assert not any("drawbox=" in part for part in commands[0])
+
+
+def test_resolve_video_asset_defaults_to_omni(monkeypatch, tmp_path: Path) -> None:
+    captured = {}
+
+    class FakeOmni:
+        def create_video(self, prompt, *, ratio, resolution):
+            captured["prompt"] = prompt
+            captured["ratio"] = ratio
+            return "video-object"
+
+        def download(self, video, output):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"MP4")
+            return output
+
+    monkeypatch.setattr(promo, "OmniClient", lambda *a, **k: FakeOmni())
+    monkeypatch.setattr(
+        promo, "SeedDanceClient",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("omni is the default engine")),
+    )
+
+    asset = PromoAsset(kind="video", value="slow push in")
+    output = promo._resolve_video_asset(asset, 2, tmp_path / "work", "original")
+
+    assert output == tmp_path / "work" / "assets" / "02.mp4"
+    assert captured["ratio"] == "16:9"
+    assert captured["prompt"].prompt == "slow push in"

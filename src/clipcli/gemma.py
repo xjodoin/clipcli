@@ -92,6 +92,7 @@ def plan_promo_with_gemma(
     work_dir: Path | None = None,
     frame_count: int | None = None,
     document: Any | None = None,
+    analysis: Any | None = None,
     raw_path: Path | None = None,
 ) -> PromoPlan:
     """Plan a promo montage by watching keyframes and listening to the soundtrack on-device."""
@@ -120,6 +121,7 @@ def plan_promo_with_gemma(
         with_video=False,
         video_duration=video_duration,
         document=document,
+        analysis=analysis,
     )
     if frames:
         prompt = _media_preamble(frames, digest) + "\n\n" + prompt

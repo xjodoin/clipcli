@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .models import ClipPlan, RenderStyle, Transcript, TranscriptSegment, Word
+from .models import CaptionStyle, ClipPlan, RenderStyle, Transcript, TranscriptSegment, Word
 
 
 def write_ass_captions(
@@ -196,13 +196,26 @@ def write_promo_overlays(
     tagline: str = "",
     end_start: float | None = None,
     end_end: float | None = None,
+    footnotes: list[tuple[float, float, str]] | None = None,
+    caption_style: CaptionStyle = "outline",
 ) -> Path:
-    """Write the promo ASS overlay: per-scene key messages plus an end card."""
+    """Write the promo ASS overlay: per-scene key messages plus an end card.
+
+    `caption_style` picks how key messages meet the footage. "outline" (a white
+    face with a dark border) suits photographic and dark shots. "box" sets the
+    text on an opaque navy plate, which is what bright product UI needs — white
+    text on a white dashboard is unreadable however heavy the outline.
+    """
     output.parent.mkdir(parents=True, exist_ok=True)
     base = min(width, height)
     key_size = max(28, int(base * 0.058))
     title_size = max(40, int(base * 0.085))
     tagline_size = max(24, int(base * 0.042))
+    note_size = max(16, int(base * 0.026))
+    # ASS colours are &HAABBGGRR, and alpha runs backwards: 00 is opaque, FF clear.
+    # This is the same brand navy make_end_card paints (0x0E1320).
+    key_border = "3,6,0" if caption_style == "box" else "1,4,2"
+    key_back = "&H2020130E" if caption_style == "box" else "&H66000000"
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -217,8 +230,12 @@ def write_promo_overlays(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
         (
-            f"Style: Key,Arial,{key_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H66000000,"
-            f"-1,0,0,0,100,100,1,0,1,4,2,2,{int(width * 0.08)},{int(width * 0.08)},{int(height * 0.085)},1"
+            f"Style: Key,Arial,{key_size},&H00FFFFFF,&H0000FFFF,&H00101010,{key_back},"
+            f"-1,0,0,0,100,100,1,0,{key_border},2,{int(width * 0.08)},{int(width * 0.08)},{int(height * 0.085)},1"
+        ),
+        (
+            f"Style: Note,Arial,{note_size},&H00F0F0F0,&H0000FFFF,&H00101010,&H3020130E,"
+            f"0,0,0,0,100,100,0,0,3,4,0,2,{int(width * 0.08)},{int(width * 0.08)},{int(height * 0.030)},1"
         ),
         (
             f"Style: Title,Arial,{title_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H66000000,"
@@ -239,6 +256,14 @@ def write_promo_overlays(
         lines.append(
             f"Dialogue: 1,{_ass_time(start)},{_ass_time(end)},Key,,0,0,0,,"
             f"{{\\fad(180,180)}}{_escape_ass(message.upper())}"
+        )
+    for start, end, text in footnotes or []:
+        note = " ".join(text.split())
+        if not note or end <= start:
+            continue
+        lines.append(
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Note,,0,0,0,,"
+            f"{{\\fad(180,180)}}{_escape_ass(note)}"
         )
     if end_start is not None and end_end is not None and end_end > end_start:
         if title.strip():

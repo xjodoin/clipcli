@@ -237,3 +237,174 @@ def test_resolve_vo_voice_passes_plain_values_through(tmp_path: Path) -> None:
     assert _resolve_vo_voice(options, tmp_path) == "Charon"
     options.vo_voice = None
     assert _resolve_vo_voice(options, tmp_path) is None
+
+
+def test_mix_voiceover_music_layers_scene_ambience(monkeypatch, tmp_path: Path) -> None:
+    captured = {}
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: captured.update(command=command))
+
+    ffmpeg.mix_voiceover_music(
+        tmp_path / "silent.mp4",
+        [(tmp_path / "vo-01.wav", 0.45)],
+        tmp_path / "promo.mp4",
+        music=tmp_path / "bed.mp3",
+        duration=30.0,
+        ambience=[(tmp_path / "01-ambience.wav", 0.0), (tmp_path / "03-ambience.wav", 8.2)],
+        ambience_volume=0.18,
+    )
+
+    command = captured["command"]
+    filter_complex = command[command.index("-filter_complex") + 1]
+    # Inputs: 0 video, 1 voiceover, 2 music, then the ambience tracks.
+    assert "[3:a]" in filter_complex and "[4:a]" in filter_complex
+    assert "adelay=8200|8200" in filter_complex
+    assert "volume=0.1800[amb]" in filter_complex
+    # Music and ambience merge into one background so a single duck keeps VO on top.
+    assert "[bed][amb]amix" in filter_complex
+    assert "[bg][vokey]sidechaincompress" in filter_complex
+
+
+def test_mix_voiceover_music_ducks_ambience_without_music(monkeypatch, tmp_path: Path) -> None:
+    captured = {}
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: captured.update(command=command))
+
+    ffmpeg.mix_voiceover_music(
+        tmp_path / "silent.mp4",
+        [(tmp_path / "vo-01.wav", 0.45)],
+        tmp_path / "promo.mp4",
+        music=None,
+        duration=20.0,
+        ambience=[(tmp_path / "01-ambience.wav", 2.0)],
+    )
+
+    filter_complex = captured["command"][captured["command"].index("-filter_complex") + 1]
+    assert "[2:a]" in filter_complex  # ambience directly after the voiceover input
+    assert "[amb][vokey]sidechaincompress" in filter_complex
+
+
+def test_compose_shot_prompt_layers_camera_lighting_style() -> None:
+    from clipcli.models import PromoAsset
+    from clipcli.promo import _compose_shot_prompt
+
+    asset = PromoAsset(
+        kind="video",
+        value="a nurse checks a patient dashboard on a tablet",
+        camera="slow push-in",
+        lighting="soft window key",
+        style="shallow depth of field",
+    )
+
+    prompt = _compose_shot_prompt(asset, "35mm prime, warm neutral grade")
+
+    assert prompt == (
+        "a nurse checks a patient dashboard on a tablet "
+        "Camera: slow push-in. "
+        "Lighting: soft window key. "
+        "Style: shallow depth of field, 35mm prime, warm neutral grade."
+    )
+
+
+def test_compose_shot_prompt_without_grammar_is_the_plain_subject() -> None:
+    from clipcli.models import PromoAsset
+    from clipcli.promo import _compose_shot_prompt
+
+    asset = PromoAsset(kind="video", value="slow cinematic push-in")
+
+    assert _compose_shot_prompt(asset) == "slow cinematic push-in"
+
+
+def _asset_timed(durations: list[float], vo_durations: list[float | None] | None = None):
+    from clipcli.models import PromoAsset
+    from clipcli.promo import _TimedScene
+
+    vo_durations = vo_durations or [None] * len(durations)
+    timed = []
+    for duration, vo_duration in zip(durations, vo_durations):
+        scene = PromoScene(start=0.0, end=1.0, asset=PromoAsset(kind="video", value="x"))
+        vo = None
+        if vo_duration is not None:
+            vo = VoiceoverLine(text="t", path=Path("vo.wav"), duration=vo_duration)
+        timed.append(_TimedScene(scene=scene, start=0.0, duration=duration, vo=vo))
+    return timed
+
+
+def test_snap_to_beats_moves_cut_onto_nearby_onset(tmp_path: Path) -> None:
+    from clipcli.promo import _assign_montage_starts, _snap_to_beats
+
+    options = PromoOptions(
+        source=None, output_dir=tmp_path, transition_seconds=0.0, end_card=False
+    )
+    timed = _asset_timed([4.0, 4.0])
+    _assign_montage_starts(timed, options)
+
+    _snap_to_beats(timed, [4.3], options, video_duration=0.0)
+
+    assert timed[0].duration == pytest.approx(4.3)
+    assert timed[1].duration == pytest.approx(3.7)
+    assert timed[1].montage_start == pytest.approx(4.3)
+
+
+def test_snap_to_beats_skips_onsets_beyond_tolerance(tmp_path: Path) -> None:
+    from clipcli.promo import _assign_montage_starts, _snap_to_beats
+
+    options = PromoOptions(
+        source=None, output_dir=tmp_path, transition_seconds=0.0, end_card=False
+    )
+    timed = _asset_timed([4.0, 4.0])
+    _assign_montage_starts(timed, options)
+
+    _snap_to_beats(timed, [5.0], options, video_duration=0.0)
+
+    assert timed[0].duration == pytest.approx(4.0)
+    assert timed[1].duration == pytest.approx(4.0)
+
+
+def test_snap_to_beats_never_crowds_a_voiceover_line(tmp_path: Path) -> None:
+    from clipcli.promo import _assign_montage_starts, _snap_to_beats
+
+    options = PromoOptions(
+        source=None, output_dir=tmp_path, transition_seconds=0.0, end_card=False
+    )
+    # Scene 2's narration runs 3.6s: shrinking it to 3.7s would leave less than
+    # the 0.5s of air the floor guarantees, so the cut must stay put.
+    timed = _asset_timed([4.0, 4.0], vo_durations=[None, 3.6])
+    _assign_montage_starts(timed, options)
+
+    _snap_to_beats(timed, [4.3], options, video_duration=0.0)
+
+    assert timed[0].duration == pytest.approx(4.0)
+    assert timed[1].duration == pytest.approx(4.0)
+
+
+def test_collect_scene_audio_extracts_generated_scene_soundtracks(monkeypatch, tmp_path: Path) -> None:
+    from clipcli.models import PromoAsset
+    from clipcli.promo import _TimedScene, _collect_scene_audio
+
+    work_dir = tmp_path / "work"
+    (work_dir / "assets").mkdir(parents=True)
+    (work_dir / "assets" / "01.mp4").write_bytes(b"MP4")
+    (work_dir / "assets" / "03.mp4").write_bytes(b"MP4")
+
+    video_scene = PromoScene(start=0.0, end=1.0, asset=PromoAsset(kind="video", value="x"))
+    muted_scene = PromoScene(start=0.0, end=1.0, asset=PromoAsset(kind="video", value="x", mute=True))
+    image_scene = PromoScene(start=0.0, end=1.0, asset=PromoAsset(kind="generate", value="x"))
+    timed = [
+        _TimedScene(scene=video_scene, start=0.0, duration=5.0, montage_start=0.0),
+        _TimedScene(scene=image_scene, start=0.0, duration=4.0, montage_start=4.65),
+        _TimedScene(scene=muted_scene, start=0.0, duration=4.0, montage_start=8.3),
+    ]
+
+    monkeypatch.setattr(promo.ffmpeg, "probe_has_audio", lambda path: True)
+    extracted = []
+
+    def fake_extract(clip, output, *, duration):
+        extracted.append((clip, duration))
+        return output
+
+    monkeypatch.setattr(promo.ffmpeg, "extract_scene_audio", fake_extract)
+
+    ambience = _collect_scene_audio(timed, work_dir)
+
+    # Only the unmuted video scene contributes; the still and the muted scene don't.
+    assert extracted == [(work_dir / "assets" / "01.mp4", 5.0)]
+    assert ambience == [(work_dir / "segments" / "01-ambience.wav", 0.0)]

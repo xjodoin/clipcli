@@ -10,9 +10,18 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
+from .assets import DEFAULT_IMAGE_MODEL, generate_image
 from .gemini import DEFAULT_GEMINI_MODEL, parse_plan_json, plan_clips_with_gemini
 from .gemma import DEFAULT_GEMMA_MODEL, plan_clips_with_gemma
-from .models import OutputMode, PlannerBackend, RenderStyle, SoundIntensity, SoundSource
+from .models import (
+    MusicProvider,
+    OutputMode,
+    PlannerBackend,
+    RenderStyle,
+    SoundIntensity,
+    SoundSource,
+    VideoProvider,
+)
 from .pipeline import GenerateOptions, generate
 from .promo import PromoOptions, generate_promo
 from .transcribe import load_transcript, save_transcript
@@ -129,14 +138,22 @@ def promo(
     gemini_model: Annotated[str, typer.Option("--gemini-model", help="Gemini model for promo planning.")] = DEFAULT_GEMINI_MODEL,
     gemma_model: Annotated[str, typer.Option("--gemma-model", help="Local MLX model for --planner gemma.")] = DEFAULT_GEMMA_MODEL,
     no_video_planning: Annotated[bool, typer.Option("--no-video-planning", help="Plan from the transcript only; skip the video proxy upload.")] = False,
+    analyze_source: Annotated[bool, typer.Option("--analyze", help="Build (and cache) a shot map of the source first — shot boundaries, per-shot descriptions, visual scores — and ground planning on it.")] = False,
     vo_provider: Annotated[VoiceoverProvider, typer.Option("--vo-provider", help="Voiceover provider: chatterbox (local Hugging Face), gemini, or say (macOS).")] = "gemini",
     vo_voice: Annotated[str | None, typer.Option("--vo-voice", help="Voice name (gemini/say); for chatterbox: a reference audio file to clone, or source:START[-END] to clone a speaker from the input video.")] = None,
     vo_exaggeration: Annotated[float, typer.Option("--vo-exaggeration", min=0.0, max=2.0, help="Chatterbox emotion intensity: 0.3 calm, 0.5 neutral, 0.7+ energetic.")] = 0.5,
+    vo_pace: Annotated[float | None, typer.Option("--vo-pace", min=90, max=200, help="Target narration pace in words per minute; retimes takes that drift off it.")] = None,
     tts_model: Annotated[str, typer.Option("--tts-model", help="Gemini TTS model.")] = DEFAULT_TTS_MODEL,
     no_music: Annotated[bool, typer.Option("--no-music", help="Skip the music bed.")] = False,
-    music_query: Annotated[str | None, typer.Option("--music-query", help="Override the planned music search query.")] = None,
-    music_file: Annotated[Path | None, typer.Option("--music-file", help="Use a local music file instead of searching.")] = None,
+    music_query: Annotated[str | None, typer.Option("--music-query", help="Override the planned music query.")] = None,
+    music_file: Annotated[Path | None, typer.Option("--music-file", help="Use a local music file instead of generating or searching.")] = None,
     music_volume: Annotated[float, typer.Option("--music-volume", min=0.0, max=1.0, help="Music bed volume before ducking (applied after loudness normalization).")] = 0.45,
+    video_provider: Annotated[VideoProvider, typer.Option("--video-provider", help="Engine for generated video scenes: omni (Gemini) or seedance (fal/Ark).")] = "omni",
+    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini) or freesound (search licensed tracks).")] = "lyria",
+    no_scene_audio: Annotated[bool, typer.Option("--no-scene-audio", help="Drop generated scenes' own soundtracks instead of mixing them under the narration.")] = False,
+    scene_audio_volume: Annotated[float, typer.Option("--scene-audio-volume", min=0.0, max=1.0, help="Level of each generated scene's own soundtrack (after loudness matching, before ducking).")] = 0.18,
+    no_beat_sync: Annotated[bool, typer.Option("--no-beat-sync", help="Keep cuts where the narration puts them instead of snapping them to the music's beats.")] = False,
+
     no_end_card: Annotated[bool, typer.Option("--no-end-card", help="Skip the title/tagline end card.")] = False,
 ) -> None:
     """Generate a short marketing montage: multi-shot edit, voiceover, key messages, music."""
@@ -157,14 +174,21 @@ def promo(
             plan_path=plan,
             document_path=doc,
             video_planning=not no_video_planning,
+            analyze=analyze_source,
             vo_provider=vo_provider,
             vo_voice=vo_voice,
             vo_exaggeration=vo_exaggeration,
+            vo_pace=vo_pace,
             tts_model=tts_model,
             music=not no_music,
             music_query=music_query,
             music_file=music_file,
             music_volume=music_volume,
+            video_provider=video_provider,
+            music_provider=music_provider,
+            scene_audio=not no_scene_audio,
+            scene_audio_volume=scene_audio_volume,
+            beat_sync=not no_beat_sync,
             end_card=not no_end_card,
         )
     )
@@ -178,6 +202,143 @@ def promo(
     if result.music:
         table.add_row("music", str(result.music))
     console.print(table)
+
+
+@app.command("storyboard")
+def storyboard(
+    plan_path: Annotated[Path, typer.Argument(metavar="PLAN", help="Promo plan JSON where every scene carries its own asset.")],
+    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory.")] = Path("outputs/storyboard"),
+    duration: Annotated[float, typer.Option("--duration", "-d", min=10, max=300, help="Target duration; scenes stretch toward it when narration runs short.")] = 75.0,
+    mode: Annotated[OutputMode, typer.Option("--mode", help="Frame: original (16:9) or a vertical mode.")] = "original",
+    render_style: Annotated[RenderStyle, typer.Option("--render-style", help="Visual style: viral or clean.")] = "clean",
+    language: Annotated[str | None, typer.Option("--language", help="Voiceover language (defaults to the plan's).")] = None,
+    vo_provider: Annotated[VoiceoverProvider, typer.Option("--vo-provider", help="Voiceover provider: gemini, chatterbox (local), or say (macOS).")] = "gemini",
+    vo_voice: Annotated[str | None, typer.Option("--vo-voice", help="Voice name for the chosen provider.")] = None,
+    vo_pace: Annotated[float | None, typer.Option("--vo-pace", min=90, max=200, help="Target narration pace in words per minute; retimes takes that drift off it.")] = None,
+    tts_model: Annotated[str, typer.Option("--tts-model", help="Gemini TTS model.")] = DEFAULT_TTS_MODEL,
+    no_music: Annotated[bool, typer.Option("--no-music", help="Skip the music bed.")] = False,
+    music_query: Annotated[str | None, typer.Option("--music-query", help="Override the planned music search query.")] = None,
+    music_file: Annotated[Path | None, typer.Option("--music-file", help="Use a local music file instead of searching.")] = None,
+    music_volume: Annotated[float, typer.Option("--music-volume", min=0.0, max=1.0, help="Music bed volume before ducking.")] = 0.50,
+    video_provider: Annotated[VideoProvider, typer.Option("--video-provider", help="Engine for generated video scenes: omni (Gemini) or seedance (fal/Ark).")] = "omni",
+    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini) or freesound (search licensed tracks).")] = "lyria",
+    no_scene_audio: Annotated[bool, typer.Option("--no-scene-audio", help="Drop generated scenes' own soundtracks instead of mixing them under the narration.")] = False,
+    scene_audio_volume: Annotated[float, typer.Option("--scene-audio-volume", min=0.0, max=1.0, help="Level of each generated scene's own soundtrack (after loudness matching, before ducking).")] = 0.18,
+    no_beat_sync: Annotated[bool, typer.Option("--no-beat-sync", help="Keep cuts where the narration puts them instead of snapping them to the music's beats.")] = False,
+
+    max_scene_seconds: Annotated[float, typer.Option("--max-scene-seconds", min=2.0, help="Longest a single shot may run.")] = 12.0,
+    no_end_card: Annotated[bool, typer.Option("--no-end-card", help="Skip the title/tagline end card.")] = False,
+) -> None:
+    """Build a video from a storyboard alone — no source footage, every scene an asset.
+
+    Scene assets may be local screen recordings (kind "clip"), local or fetched
+    stills, Nano Banana generations, or SeedDance shots.
+    """
+    result = generate_promo(
+        PromoOptions(
+            source=None,
+            output_dir=output_dir,
+            duration=duration,
+            mode=mode,
+            render_style=render_style,
+            language=language,
+            plan_path=plan_path,
+            vo_provider=vo_provider,
+            vo_voice=vo_voice,
+            vo_pace=vo_pace,
+            tts_model=tts_model,
+            music=not no_music,
+            music_query=music_query,
+            music_file=music_file,
+            music_volume=music_volume,
+            video_provider=video_provider,
+            music_provider=music_provider,
+            scene_audio=not no_scene_audio,
+            scene_audio_volume=scene_audio_volume,
+            beat_sync=not no_beat_sync,
+            max_scene_seconds=max_scene_seconds,
+            end_card=not no_end_card,
+        )
+    )
+    table = Table(title=f"Storyboard ({result.duration:.1f}s)")
+    table.add_column("Type")
+    table.add_column("Path")
+    table.add_row("plan", str(result.plan))
+    table.add_row("video", str(result.video))
+    for vo_path in result.voiceover:
+        table.add_row("voiceover", str(vo_path))
+    if result.music:
+        table.add_row("music", str(result.music))
+    console.print(table)
+
+
+@app.command("analyze")
+def analyze(
+    video: Annotated[Path, typer.Argument(help="Video to analyze.")],
+    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory (analysis.json plus the carrier frames).")] = Path("outputs/analysis"),
+    frames: Annotated[int, typer.Option("--frames", min=4, max=128, help="Carrier-frame budget uploaded for review; redundant frames are evicted first.")] = 32,
+    transcript: Annotated[Path | None, typer.Option("--transcript", help="Transcript JSON to ground the shot descriptions.")] = None,
+    model: Annotated[str, typer.Option("--model", help="Gemini model for the review pass.")] = DEFAULT_GEMINI_MODEL,
+    force: Annotated[bool, typer.Option("--force", help="Re-analyze even when a cached analysis.json exists.")] = False,
+) -> None:
+    """Understand the footage: shot boundaries, per-shot descriptions, visual scores.
+
+    Local shot detection picks one representative "carrier" frame per stretch of
+    footage (VideoScan-style: over budget, the frame most similar to a retained
+    neighbour is evicted first), and one Gemini pass over the survivors returns
+    a factual shot map. Cached as analysis.json; `promo --analyze` builds the
+    same map into its work dir and grounds its planning on it.
+    """
+    from .analyze import analyze_video
+
+    source = video.expanduser().resolve()
+    if not source.exists():
+        raise typer.BadParameter(f"Video not found: {source}")
+    loaded = load_transcript(transcript) if transcript else None
+    result = analyze_video(
+        source, output_dir, transcript=loaded, model=model, budget=frames, force=force
+    )
+    if result.summary:
+        console.print(result.summary)
+    if result.topics:
+        console.print(f"[dim]Topics: {', '.join(result.topics)}[/dim]")
+    table = Table(title=f"Shots ({len(result.shots)}, {result.duration:.0f}s)")
+    table.add_column("Range")
+    table.add_column("Visual")
+    table.add_column("Description")
+    for shot in result.shots:
+        description = shot.description
+        if shot.on_screen_text:
+            description += f' [dim]("{shot.on_screen_text}")[/dim]'
+        table.add_row(f"{shot.start:.1f}-{shot.end:.1f}s", f"{shot.visual_score}/5", description)
+    console.print(table)
+    console.print(f"Wrote {output_dir / 'analysis.json'}")
+
+
+@app.command("still")
+def still(
+    prompt: Annotated[str, typer.Argument(help="What to draw. Describe the frame, not the motion.")],
+    output: Annotated[Path, typer.Option("--out", "-o", help="Where to write the still.")] = Path("still.png"),
+    aspect_ratio: Annotated[str, typer.Option("--aspect", help="Frame shape: 16:9, 9:16, 1:1.")] = "16:9",
+    model: Annotated[str, typer.Option("--model", help="Image model.")] = DEFAULT_IMAGE_MODEL,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
+) -> None:
+    """Generate one still with Nano Banana.
+
+    Storyboard scenes reference stills two ways: a `generate` asset holds the
+    prompt and clipcli draws it at render time, or a `video` asset points `image`
+    at a file on disk and the motion engine animates that exact frame. The second
+    is what you want for anything a client approves, and it needs the file to
+    exist first — that is what this command is for.
+    """
+    if output.exists() and not force:
+        console.print(f"[yellow]{output} already exists; pass --force to replace it.[/yellow]")
+        raise typer.Exit(1)
+    generate_image(prompt, output, model=model, aspect_ratio=aspect_ratio)
+    # The image models answer in whatever container they like, so a file named
+    # .png is often a JPEG. Everything downstream sniffs content rather than
+    # trusting the suffix, but say what actually landed rather than imply PNG.
+    console.print(f"Wrote {output} ({_describe_image(output)})")
 
 
 @app.command()
@@ -247,6 +408,26 @@ def validate_plan(
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(result.model_dump_json(indent=2))
         console.print(f"Wrote normalized plan to {output}")
+
+
+def _describe_image(path: Path) -> str:
+    """Report the real container and size of a written image."""
+    head = path.read_bytes()[:12]
+    if head.startswith(b"\x89PNG"):
+        kind = "PNG"
+    elif head.startswith(b"\xff\xd8"):
+        kind = "JPEG"
+    elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        kind = "WebP"
+    else:
+        kind = "unknown format"
+    try:
+        from .ffmpeg import probe_dimensions
+
+        size = probe_dimensions(path)
+    except Exception:
+        size = None
+    return f"{kind}, {size[0]}x{size[1]}" if size else kind
 
 
 def _print_result(

@@ -48,6 +48,54 @@ class Transcript(BaseModel):
         return "\n".join(lines)
 
 
+class ShotAnalysis(BaseModel):
+    """One detected shot of the source footage, described by the analysis pass."""
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    description: str = ""
+    on_screen_text: str = ""
+    people: bool = False
+    visual_score: int = Field(default=3, ge=1, le=5)
+    """Montage b-roll worthiness: 5 striking and well lit, 1 static filler."""
+
+
+class VideoAnalysis(BaseModel):
+    """A compact structured understanding of source footage: what it shows, shot by shot.
+
+    Produced once by `clipcli analyze` (local shot detection plus one multimodal
+    review of carrier frames) and cached, so planners can ground on a reliable
+    shot map instead of re-watching the video."""
+
+    source: str | None = None
+    duration: float = 0.0
+    summary: str = ""
+    topics: list[str] = Field(default_factory=list)
+    language: str | None = None
+    shots: list[ShotAnalysis] = Field(default_factory=list)
+
+    def as_prompt_block(self, max_chars: int = 12_000) -> str:
+        lines = [
+            "Shot map from a prior analysis of the source video "
+            "(detected shot boundaries are reliable cut points):"
+        ]
+        if self.summary.strip():
+            lines.append(f"Video summary: {self.summary.strip()}")
+        used = sum(len(line) + 1 for line in lines)
+        for shot in self.shots:
+            entry = (
+                f"- [{format_seconds(shot.start)} - {format_seconds(shot.end)}] "
+                f"(visual {shot.visual_score}/5) {shot.description.strip()}"
+            )
+            if shot.on_screen_text.strip():
+                entry += f' | on-screen text: "{shot.on_screen_text.strip()}"'
+            if used + len(entry) + 1 > max_chars:
+                break
+            lines.append(entry)
+            used += len(entry) + 1
+        return "\n".join(lines)
+
+
 class Virality(BaseModel):
     hook_score: int = Field(default=15, ge=0, le=25)
     engagement_score: int = Field(default=15, ge=0, le=25)
@@ -108,11 +156,11 @@ class ClipPlanResult(BaseModel):
 
 
 class PromoAsset(BaseModel):
-    """A visual shown instead of source footage: a real logo, a fetched/local image, a generated still, or a generated video."""
+    """A visual shown instead of source footage: a real logo, a fetched/local image, a generated still, a local video clip, or a generated video."""
 
-    kind: Literal["generate", "logo", "url", "file", "video"]
+    kind: Literal["generate", "logo", "url", "file", "clip", "video"]
     value: str
-    """Image prompt (generate), website domain (logo), direct image URL (url), local path (file), or SeedDance motion prompt (video)."""
+    """Image prompt (generate), website domain (logo), direct image URL (url), local image path (file), local video path (clip), or SeedDance motion prompt (video)."""
     fit: Literal["cover", "card"] | None = None
     """Override framing: cover fills the frame, card centers on a backdrop. Defaults by kind."""
     card_color: str | None = None
@@ -121,15 +169,30 @@ class PromoAsset(BaseModel):
     """Draw a thin brand accent line beneath a card-framed asset."""
     image: str | None = None
     """For kind="video": a seed-frame image path so SeedDance animates that exact still (image-to-video)."""
+    mute: bool = False
+    """For kind="video": drop the clip's own generated soundtrack instead of mixing it under the narration."""
+    camera: str = ""
+    """For kind="video"/"generate": the camera direction in real cinematography vocabulary — "slow push-in", "orbit", "locked off", "tracking shot"."""
+    lighting: str = ""
+    """For kind="video"/"generate": the light — "soft window key", "golden hour", "neon rim"."""
+    style: str = ""
+    """For kind="video"/"generate": a per-shot look layered on top of the plan's visual_style."""
+    start: float = Field(default=0.0, ge=0)
+    """For kind="clip": seconds to skip from the head of the local video."""
+    speed: float = Field(default=1.0, gt=0.1, le=8.0)
+    """For kind="clip": playback rate; >1 compresses a slow screen recording into the shot."""
 
 
 class PromoScene(BaseModel):
     """One shot of a marketing montage: a source range, a voiceover line, and a key message."""
 
-    start: float = Field(ge=0)
-    end: float = Field(gt=0)
+    start: float = Field(default=0.0, ge=0)
+    end: float = Field(default=1.0, gt=0)
+    """Source range. Ignored — and safely omitted — when the scene carries its own asset."""
     vo: str = ""
     key_message: str = ""
+    footnote: str = ""
+    """Small print under the key message — disclaimers, attributions, conditions of use."""
     duration_hint: float | None = Field(default=None, gt=0)
     asset: PromoAsset | None = None
 
@@ -153,6 +216,12 @@ class PromoPlan(BaseModel):
     target_seconds: float = Field(default=30.0, gt=0)
     music_query: str = "uplifting corporate technology music"
     vo_style: str = ""
+    visual_style: str = ""
+    """One shared grade for every generated shot — lens, palette, era — so the
+    montage cuts like one film instead of a mood board."""
+    caption_style: CaptionStyle = "outline"
+    """How key messages sit on the frame: "outline" for dark footage, "box" for a
+    navy plate that stays legible over bright product UI."""
     scenes: list[PromoScene]
 
     @property
@@ -175,6 +244,9 @@ class RenderMode(str):
 OutputMode = Literal["vertical", "vertical_auto", "vertical_left", "vertical_right", "original"]
 PlannerBackend = Literal["gemini", "gemma"]
 RenderStyle = Literal["viral", "clean"]
+CaptionStyle = Literal["outline", "box"]
+VideoProvider = Literal["omni", "seedance"]
+MusicProvider = Literal["lyria", "freesound"]
 SoundSource = Literal["freesound"]
 SoundIntensity = Literal["low", "medium", "high"]
 

@@ -20,7 +20,7 @@ from .models import (
 )
 
 
-DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+DEFAULT_GEMINI_MODEL = "gemini-3.7-flash"
 
 
 SYSTEM_PROMPT = """You are a state-of-the-art short-form video producer.
@@ -78,6 +78,7 @@ Rules:
 - Scene source ranges must use original-video timestamps in seconds and must not overlap.
 - Open with the strongest visual hook, close with the product/brand promise.
 - music_query is always concise English keywords for a royalty-free music search.
+- visual_style is one shared cinematic grade for every generated shot — lens, palette, era, finish (e.g. "shot on a 35mm prime, warm neutral grade, soft contrast, modern tech-brand look") — so the montage cuts like one film. Always in English.
 
 The JSON schema is:
 {
@@ -87,18 +88,27 @@ The JSON schema is:
   "target_seconds": 30,
   "music_query": "uplifting corporate technology music",
   "vo_style": "short direction for the narrator, in English",
+  "visual_style": "one shared cinematic grade for all generated shots, in English",
   "scenes": [
     {
       "start": 12.3,
       "end": 16.1,
       "vo": "one voiceover sentence",
       "key_message": "ON-SCREEN KEY MESSAGE",
-      "asset": {"kind": "generate|video|logo|url|file", "value": "image prompt, SeedDance motion prompt, organization website domain, direct image URL, or provided local file path"}
+      "asset": {
+        "kind": "generate|video|logo|url|file",
+        "value": "image prompt, video motion prompt, organization website domain, direct image URL, or provided local file path",
+        "camera": "for generate/video: the camera direction",
+        "lighting": "for generate/video: the light",
+        "style": "for generate/video: an optional per-shot look on top of visual_style"
+      }
     }
   ]
 }
 
-The "asset" field is optional: when present the scene shows that visual instead of source footage. Use it sparingly — partner/branding cards ("logo" with the organization's website domain, or "file" with the exact path of a provided document image), a still diagram/visual the footage cannot show ("generate" with a detailed image prompt), or an animated b-roll clip ("video" with a SeedDance motion prompt). Never use "generate" or "video" for a real organization's logo.
+The "asset" field is optional: when present the scene shows that visual instead of source footage. Use it sparingly — partner/branding cards ("logo" with the organization's website domain, or "file" with the exact path of a provided document image), a still diagram/visual the footage cannot show ("generate" with a detailed image prompt), or an animated b-roll clip ("video" with a motion prompt). Never use "generate" or "video" for a real organization's logo.
+
+For "generate" and "video" assets, direct like a cinematographer. Put ONE subject and ONE action in "value" — generators trade stacked requirements off against each other. Put the move in "camera" using real vocabulary ("slow push-in", "orbit", "tracking shot", "locked off", "crane down", "dolly zoom" — never a vague "camera moves"), the light in "lighting" ("soft window key", "golden hour backlight", "neon rim, practical sources"), and only per-shot deviations from visual_style in "style". Camera, lighting and style are always in English.
 """
 
 
@@ -153,6 +163,7 @@ def plan_promo_with_gemini(
     model: str = DEFAULT_GEMINI_MODEL,
     api_key: str | None = None,
     document: Any | None = None,
+    analysis: Any | None = None,
     raw_path: Path | None = None,
 ) -> PromoPlan:
     try:
@@ -164,8 +175,8 @@ def plan_promo_with_gemini(
     api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError("Set GEMINI_API_KEY or GOOGLE_API_KEY to use Gemini planning.")
-    if transcript is None and video is None:
-        raise ValueError("Promo planning needs a transcript, a video, or both.")
+    if transcript is None and video is None and analysis is None:
+        raise ValueError("Promo planning needs a transcript, a video, or an analysis.")
 
     client = genai.Client(api_key=api_key)
     prompt = _build_promo_prompt(
@@ -176,6 +187,7 @@ def plan_promo_with_gemini(
         with_video=video is not None,
         video_duration=video_duration,
         document=document,
+        analysis=analysis,
     )
     contents: list[Any] = []
     uploaded = None
@@ -254,6 +266,7 @@ def _build_promo_prompt(
     with_video: bool,
     video_duration: float | None = None,
     document: Any | None = None,
+    analysis: Any | None = None,
 ) -> str:
     target_language = language or (transcript.language if transcript else None) or "the source language"
     lines = [
@@ -283,6 +296,18 @@ def _build_promo_prompt(
         lines.append(
             "- Watch the attached video and choose visually strong, non-overlapping shots; "
             "timestamps must match the attached video."
+        )
+    if analysis is not None:
+        lines.extend(
+            [
+                "",
+                analysis.as_prompt_block(),
+                (
+                    "Use the shot map to choose scene ranges: prefer shots with a high "
+                    "visual score, align scene starts with the mapped shot boundaries, "
+                    "and never plan a scene across footage the map describes as filler."
+                ),
+            ]
         )
     if document is not None:
         lines.extend(["", document.as_prompt_block()])
