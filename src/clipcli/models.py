@@ -156,11 +156,11 @@ class ClipPlanResult(BaseModel):
 
 
 class PromoAsset(BaseModel):
-    """A visual shown instead of source footage: a real logo, a fetched/local image, a generated still, a local video clip, or a generated video."""
+    """A visual shown instead of source footage: a real logo, a fetched/local image, a generated still, a local video clip, a generated video, or a built motion scene."""
 
-    kind: Literal["generate", "logo", "url", "file", "clip", "video"]
+    kind: Literal["generate", "logo", "url", "file", "clip", "video", "motion"]
     value: str
-    """Image prompt (generate), website domain (logo), direct image URL (url), local image path (file), local video path (clip), or SeedDance motion prompt (video)."""
+    """Image prompt (generate), website domain (logo), direct image URL (url), local image path (file), local video path (clip), motion prompt (video), or HTML scene fragment path (motion)."""
     fit: Literal["cover", "card"] | None = None
     """Override framing: cover fills the frame, card centers on a backdrop. Defaults by kind."""
     card_color: str | None = None
@@ -221,7 +221,14 @@ class PromoPlan(BaseModel):
     montage cuts like one film instead of a mood board."""
     caption_style: CaptionStyle = "outline"
     """How key messages sit on the frame: "outline" for dark footage, "box" for a
-    navy plate that stays legible over bright product UI."""
+    navy plate that stays legible over bright product UI, "none" when the picture
+    carries its own titles and a burned-in plate would only repeat them."""
+    caption_font: str = "Arial"
+    """Font for burned-in key messages and the end card. Set the film's own face
+    here, or the captions read as a different design system than the picture."""
+    motion_css: str = ""
+    """Stylesheet layered over the motion kit for every built scene — the film's
+    brand colors and any scene-specific rules, in one place."""
     scenes: list[PromoScene]
 
     @property
@@ -244,9 +251,9 @@ class RenderMode(str):
 OutputMode = Literal["vertical", "vertical_auto", "vertical_left", "vertical_right", "original"]
 PlannerBackend = Literal["gemini", "gemma"]
 RenderStyle = Literal["viral", "clean"]
-CaptionStyle = Literal["outline", "box"]
+CaptionStyle = Literal["outline", "box", "none"]
 VideoProvider = Literal["omni", "seedance"]
-MusicProvider = Literal["lyria", "freesound"]
+MusicProvider = Literal["lyria", "freesound", "acestep"]
 SoundSource = Literal["freesound"]
 SoundIntensity = Literal["low", "medium", "high"]
 

@@ -41,6 +41,11 @@ local = [
   # in [tts]; prefer --vo-provider gemini alongside --planner gemma.
   "mlx-vlm>=0.6.1",
 ]
+motion = [
+  # Built scenes and scripted screen capture drive a real Chromium and record it.
+  # The bundled headless shell can't record video: run `playwright install chromium`.
+  "playwright>=1.49",
+]
 audio = [
   "deepfilternet>=0.5.6",
   "soundfile>=0.13.0",
@@ -68,6 +73,11 @@ Issues = "https://github.com/xjodoin/clipcli/issues"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# Ship the whole package directory: the motion kit and the capture cursor are
+# data files inside it, and the engines are useless without them.
+packages = ["src/clipcli"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

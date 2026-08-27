@@ -12,6 +12,7 @@ It is designed for creators and teams who want a practical, scriptable workflow 
 - Build ~30s marketing montages: the planner watches the video, picks shots, writes a voiceover script and on-screen key messages (`clipcli promo`).
 - Ground promo planning in a production document (`--doc` run of show / brief) and reuse its embedded images (logos, banners) as scene assets.
 - Build a video from a storyboard alone, with no source footage at all (`clipcli storyboard`): every scene brings its own asset — a screen recording, a still, a generated shot.
+- Make the footage too: `clipcli capture` records a running web app (real routes, scripted actions, a drawn cursor), and `clipcli motion` renders built scenes — diagrams, data flows, device mockups — from HTML against a bundled design kit.
 - Mix branded scene assets into montages: fetch real logos/images online, generate stills with Nano Banana 2 (Gemini image models), reuse local recordings, or generate animated shots with Gemini Omni Flash or SeedDance 2.0 (text- or image-to-video).
 - Synthesize the voiceover with Gemini TTS (or macOS `say`) and cut scene lengths to the narration.
 - Direct generated shots with real shot grammar (subject / camera / lighting / style) under one plan-wide `visual_style`, so the montage cuts like one film.
@@ -62,6 +63,9 @@ outputs/my-video/
 | `clipcli analyze <video>` | Understand the footage: local shot detection, a budget of representative "carrier" frames, one Gemini pass → a cached shot map (boundaries, descriptions, on-screen text, visual scores). |
 | `clipcli storyboard <plan.json>` | Build a video from a plan alone — no source footage. Every scene carries its own asset (local screen recording, still, generated shot, logo card). |
 | `clipcli still <prompt>` | Draw one still with Nano Banana — the seed frame a storyboard scene animates, or a background it shows. |
+| `clipcli motion <scene.html>` | Render a built scene — a system diagram, a data flow, a phone mockup — from HTML to video. |
+| `clipcli capture <shots.json>` | Record a running web app as footage: real routes, scripted actions, a cursor that moves like a hand. |
+| `clipcli review <video>` | Watch a cut and speak notes at it; each one is filed with its timecode, the frame on screen, and the scene and source file that made it. |
 | `clipcli plan <transcript>` | Select and score clips from an existing transcript with Gemini (cloud) or Gemma 4 (`--planner gemma`, local MLX). |
 | `clipcli normalize-transcript <whisperx.json>` | Convert a raw WhisperX JSON into clipcli's transcript format. |
 | `clipcli validate-plan <plan.json>` | Validate and normalize a clip plan without calling any API. |
@@ -99,6 +103,13 @@ For speech enhancement support:
 
 ```bash
 pip install -e '.[audio]'
+```
+
+For built scenes (`clipcli motion`) and screen capture (`clipcli capture`):
+
+```bash
+pip install -e '.[motion]'
+playwright install chromium   # the bundled headless shell cannot record video
 ```
 
 If you use `uv`:
@@ -290,8 +301,9 @@ Assets have to exist before the plan can point at them, so the order is fixed:
 
 ```text
 write the plan   -> the script, the scenes, what each shot shows
-make the stills  -> clipcli still  (one per generated scene)
-record the app   -> Playwright, if any scene shows software
+make the stills  -> clipcli still     (one per generated scene)
+record the app   -> clipcli capture   (if any scene shows software)
+build the rest   -> motion scenes, rendered by the assemble step itself
 assemble         -> clipcli storyboard
 ```
 
@@ -313,13 +325,95 @@ Image models answer in whatever container they like, so a file named `.png` is o
 
 ### 2. Recordings for the product scenes
 
-Any video file works as a `clip` asset: a screen recording, stock footage, a previous render. If the scenes show your own software, drive it with Playwright and record with `recordVideo`. Three things that bite:
+Any video file works as a `clip` asset: a screen recording, stock footage, a previous render. When the scenes show your own software, record it for real — `clipcli capture` drives a running app and hands back film-ready clips:
 
-- `recordVideo` starts before the first paint, so every clip opens on a blank frame — let the page settle, then trim that head off with `asset.start`.
-- Playwright letterboxes a viewport smaller than `recordVideo.size` onto grey. Keep them equal and zoom with CSS `zoom` on the root element if a panel needs to fill more frame.
-- Playwright's real pointer is invisible to the recording. Draw your own and ease it between targets, or the interaction reads as a test runner rather than a person.
+```bash
+clipcli capture capture/shots.json --out out/screens
+clipcli capture capture/shots.json --only roster     # re-record one shot
+```
 
-### 3. The plan
+The shot list is JSON the film owns. The engine is generic; everything app-specific — routes, selectors, fixtures — lives here:
+
+```jsonc
+{
+  "base_url": "http://localhost:9137",
+  "viewport": {"width": 1600, "height": 900},   // must equal the recording size
+  "query": {"lng": "en"},                        // pin the UI language
+  "init_scripts": ["capture/session.js"],        // open a session without a login screen
+  "fixture_catch_all": "re:/api/",               // requests this mock owns
+  "fixtures": [
+    {"regex": "/api/patients/$", "file": "fixtures/roster.json", "paginate": true},
+    {"match": "**/api/me", "file": "fixtures/me.json"}
+  ],
+  "shots": [{
+    "name": "roster",
+    "url": "/dashboard",
+    "wait_for": "text=Jamie",
+    "zoom": 1.1,                                 // CSS zoom, not a smaller viewport
+    "crop": [1600, 900, 0, 0],                   // must be 16:9
+    "actions": [
+      {"wait": 800}, {"move": "text=7 / 10"}, {"click": "text=Jamie"},
+      {"type": ["input[placeholder*='Search']", "Jamie", 120]}, {"scan": true}
+    ]
+  }]
+}
+```
+
+Actions: `wait`, `move`/`hover`, `click`, `click_at`, `type`, `scroll`, `scan` (a slow drift down and partway back, so a static panel isn't a freeze-frame), `eval`.
+
+What the engine handles, because each one is a lesson:
+
+- **The head is trimmed.** Recording starts before the first paint, so every raw clip opens on a blank frame; `settle` seconds are waited out and then cut.
+- **The viewport equals the recording size.** Playwright letterboxes a smaller page onto grey. A shot that needs to fill more frame sets `zoom`, which reflows the layout like real browser zoom and still rasterises at full size.
+- **The cursor is drawn.** Playwright's real pointer is invisible to `recordVideo`, so clipcli injects one that eases along a bowed path and ripples on click — and moves the real pointer with it, so hover states still fire.
+- **Gaps are visible.** A request matching `fixture_catch_all` but no rule is answered with an empty list and recorded in `shots.json` as a miss. Adding a screen becomes: record it, read the misses, write the fixture it asked for.
+
+Fixtures are files, not a server: the UI is the shipping product, the data is invented, and no real records are involved.
+
+### 3. Built scenes for what can't be filmed or captured
+
+Some beats have no footage and no screen: the system-layer diagram, the data flow, the loop that ties the story together, a phone whose app is native. Those are **motion scenes** — HTML fragments clipcli renders to video against a bundled design kit:
+
+```jsonc
+{"kind": "motion", "value": "motion/scenes/care-loop.html"}
+```
+
+`clipcli storyboard` renders them while assembling, sized to the shot the narration ended up needing and cached until the fragment changes — so editing a diagram is editing markup, and rebuilding the film picks it up.
+
+A fragment is markup only; clipcli wraps it in a document with the kit's stylesheet and runtime:
+
+```html
+<div class="stage captioned drift" data-for="18">
+    <div class="eyebrow" data-anim="fade" data-at="0.2">Continuous monitoring</div>
+    <h1 data-anim="up" data-at="0.5">What happens between encounters</h1>
+    <div class="card" data-anim="up" data-at="1.2"> ... </div>
+</div>
+```
+
+- `data-at` (seconds) becomes the element's animation delay, so a scene's choreography is readable in the markup and can be matched to the narration.
+- Nothing moves until clipcli releases it, after fonts and layout have settled — a slow first paint can't eat the opening of a shot.
+- `data-anim`: `fade`, `up`, `left`, `right`, `pop`. Connectors use `draw` (a line drawing itself) and `flow` (a packet travelling along it); `grow` / `grow x` for bars; `drift` on the stage for a slow push on a long hold; `pulse` for a held highlight.
+- `.stage.captioned` keeps content out of the lower band where burned-in key messages land.
+- Components: `layer`, `card`, `pill`, `chip`, `metric`, `window` (neutral desktop chrome), `phone` (with `.beside` when it shares the frame), `alertcard`, `table.grid`, `wire` (an inline connector that positions itself between two blocks).
+
+Every color is a custom property on `:root`. A film overrides them — and adds its own components — with one stylesheet, named once in the plan:
+
+```jsonc
+{"motion_css": "motion/brand.css"}
+```
+
+Take those values from the product's own theme tokens rather than picking them by eye: the film and the app should be the same design system, not two interpretations of it.
+
+To iterate on one scene without rebuilding the montage:
+
+```bash
+clipcli motion motion/scenes/care-loop.html --css motion/brand.css --seconds 12 --out /tmp/loop.mp4
+clipcli motion motion/scenes/care-loop.html --keep-document   # open the wrapped HTML in a browser
+```
+
+Motion and capture both need Playwright's full Chromium — `pip install 'clipcli[motion]' && playwright install chromium`. The bundled headless shell cannot record video.
+
+### 4. The plan
 
 ```jsonc
 {
@@ -365,7 +459,7 @@ Field by field:
 - `asset.start` / `asset.speed` — trim and retime a recording into its shot. Both eat into what's available: a 6s clip with `start: 1.5` has 4.5s left, and a shot the narration stretched to 6s will loop. Record longer than you think you need.
 - Asset paths are resolved **relative to the working directory**, so run the build from the same place every time.
 
-### 4. Assemble
+### 5. Assemble
 
 ```bash
 clipcli storyboard storyboard.json \
@@ -382,15 +476,45 @@ The flags that matter for this kind of film:
 |------|----------------------|
 | `--vo-pace 150` | TTS has no rate control and drifts slow; a narrator at 100 wpm stretches every scene it narrates. Capped at 1.15x — past that the ear hears a speed-up. |
 | `--music-volume` | The bed is normalised, then cut by this, then ducked under the narration. Three multiplications down from where you set it, so 0.2 is silence, not "quiet". |
-| `--music-provider` | `lyria` generates a bed and owes nobody; `freesound` finds a licensed one and **you owe an attribution**. |
+| `--music-provider` | `lyria` generates a bed and owes nobody; `acestep` does the same locally and, because it writes up to ten minutes in one pass, composes the edit instead of looping under it; `freesound` finds a licensed one and **you owe an attribution**. |
 | `--video-provider` | `omni` (Gemini key) or `seedance` (fal/Ark) for `video` assets. |
 | `--scene-audio-volume` | Generated scenes' own soundtracks under the narration; `--no-scene-audio` drops the layer. |
 | `--no-beat-sync` | Keep cuts where the narration puts them instead of snapping to the music's onsets. |
-| `--caption-style` via the plan | `box` over bright product UI; white-on-white is unreadable however heavy the outline. |
+| `caption_style` in the plan | `box` over bright product UI (white-on-white is unreadable however heavy the outline), `outline` over dark footage, `none` when the shots carry their own titles — a burned-in plate under a built scene just repeats its headline in another font. |
+| `caption_font` in the plan | The film's own face. Left at Arial, captions read as a second design system pasted over the picture. |
 
 **Re-running is cheap.** Generated shots, voiceover takes and the music bed are all cached under `outputs/film/work/`, keyed by their inputs. Change one line of narration and only that take is re-synthesized; change a scene's asset and only that shot regenerates. Delete a file in `work/` to force it. This matters because generation is slow and billed — expect to run the assemble step many times and the expensive parts once.
 
 **Watch stderr.** Scene lengths are decided by narration, so a clip that looked long enough in the plan can come up short once the voiceover is measured. clipcli says which scene will loop and by how much; looping is silent in the render and obvious on screen.
+
+## Reviewing a Cut
+
+Feedback on a film is expensive to act on because it arrives detached from the film. *"The text at the bottom is too big"* costs one round trip to find the shot and another to find the file that made it.
+
+```bash
+clipcli review out/video/promo.mp4
+```
+
+A player opens. **Space** pauses the cut and records; space again transcribes it and files the note. The scene list doubles as navigation — pick a shot to jump to it, or step with `[` and `]`, because a six-minute film is reviewed scene by scene rather than by scrubbing. What you get back is a work list, grouped by scene, each group naming the file to open:
+
+```markdown
+## Scene 12 — `motion/scenes/monitoring-timeline.html`
+*2:55–3:12 · motion*
+> Information comes from validated questionnaires, from the pain and medication data…
+
+- **2:56** — The music under this scene is too busy, make it sparser.
+  ![frame](frames/20260825-175753-2m56s.jpg)
+```
+
+`feedback/` lands beside the video: `feedback.json` to act on, `feedback.md` to read, plus the frame and the original audio for every note. It is rewritten after each note, so an interrupted session costs nothing, and **Finish review** in the panel saves, names the files on screen and stops the server — whoever is watching may not have the terminal it was launched from.
+
+What makes it more than a comment box:
+
+- **A note resolves to a source file**, through `promo-timing.json` — a manifest every render now writes, recording where each scene actually landed once narration length and beat-sync had their say. Review a video clipcli didn't build and it still works; the notes just can't name a scene.
+- **Transcription is local** (WhisperX). Commentary on an unreleased film shouldn't need a cloud round trip, and local models handle a French note without being told it's French. The model loads once at startup, so a note comes back in about two seconds rather than forty.
+- **Recording pauses the film and stamps the time at the button press**, not at the end — otherwise you narrate over the thing you're reviewing and the timestamp drifts away from it.
+- **Notes group by scene, not by time.** Five reactions to one diagram are one piece of work.
+- **A bad take is deletable** from the panel, and a typed note works when a mic doesn't. A failed transcription keeps the audio and says so rather than losing the take.
 
 ## Render Modes
 
@@ -566,6 +690,8 @@ clipcli --help                      # list all commands
 clipcli generate --help             # clip pipeline options
 clipcli promo --help                # montage options (assets, --doc, voiceover, music)
 clipcli storyboard --help           # build from a plan alone, no source footage
+clipcli motion --help               # render one built scene from HTML
+clipcli capture --help              # record a running web app as footage
 clipcli still --help                # generate one still
 clipcli plan --help                 # planning options (--planner gemini|gemma)
 clipcli normalize-transcript --help
@@ -591,13 +717,16 @@ Most-used options at a glance:
 | `--frames` | `analyze` | Carrier-frame budget uploaded for review (default 32); redundant frames are evicted first. |
 | `--plan` | `generate`, `promo` | Reuse/hand-edit a saved plan and skip planning. |
 | `--transcript` | `generate`, `promo` | Reuse a transcript and skip transcription. |
+| `--css` | `motion` | Project stylesheet layered over the motion kit; repeatable. |
+| `--seconds` | `motion` | How long the built scene plays. |
+| `--only` | `capture` | Record one shot; repeatable, and the manifest stays additive. |
 | `--vo-provider` | `promo`, `storyboard` | `gemini` (default), `chatterbox` (local), `say` (offline). |
 | `--vo-pace` | `promo`, `storyboard` | Target narration words per minute; retimes takes that drift off it. |
 | `--video-provider` | `promo`, `storyboard` | `omni` (default, Gemini key) or `seedance` (fal/Ark) for generated video scenes. |
 | `--no-scene-audio` | `promo`, `storyboard` | Drop generated scenes' own soundtracks instead of mixing them under the narration. |
 | `--scene-audio-volume` | `promo`, `storyboard` | Level of that layer (default 0.18, after loudness matching, before ducking). |
 | `--no-beat-sync` | `promo`, `storyboard` | Don't snap scene cuts onto the music's onsets. |
-| `--music-provider` | `promo`, `storyboard` | `lyria` (default, generated) or `freesound` (licensed search). |
+| `--music-provider` | `promo`, `storyboard` | `lyria` (generated, hosted), `acestep` (generated locally, composed at the edit's length), or `freesound` (licensed search). |
 
 ## Testing
 

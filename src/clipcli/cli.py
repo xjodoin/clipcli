@@ -12,6 +12,11 @@ from rich.table import Table
 from . import __version__
 from .assets import DEFAULT_IMAGE_MODEL, generate_image
 from .gemini import DEFAULT_GEMINI_MODEL, parse_plan_json, plan_clips_with_gemini
+from .capture import capture_shots
+from .review import DEFAULT_WHISPER_MODEL, ReviewError
+from .review import serve as serve_review
+from .motion import MotionUnavailable
+from .motion import render_scene as render_motion_scene
 from .gemma import DEFAULT_GEMMA_MODEL, plan_clips_with_gemma
 from .models import (
     MusicProvider,
@@ -149,7 +154,7 @@ def promo(
     music_file: Annotated[Path | None, typer.Option("--music-file", help="Use a local music file instead of generating or searching.")] = None,
     music_volume: Annotated[float, typer.Option("--music-volume", min=0.0, max=1.0, help="Music bed volume before ducking (applied after loudness normalization).")] = 0.45,
     video_provider: Annotated[VideoProvider, typer.Option("--video-provider", help="Engine for generated video scenes: omni (Gemini) or seedance (fal/Ark).")] = "omni",
-    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini) or freesound (search licensed tracks).")] = "lyria",
+    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini), acestep (generate locally, composed at the length of the edit), or freesound (search licensed tracks).")] = "lyria",
     no_scene_audio: Annotated[bool, typer.Option("--no-scene-audio", help="Drop generated scenes' own soundtracks instead of mixing them under the narration.")] = False,
     scene_audio_volume: Annotated[float, typer.Option("--scene-audio-volume", min=0.0, max=1.0, help="Level of each generated scene's own soundtrack (after loudness matching, before ducking).")] = 0.18,
     no_beat_sync: Annotated[bool, typer.Option("--no-beat-sync", help="Keep cuts where the narration puts them instead of snapping them to the music's beats.")] = False,
@@ -208,7 +213,7 @@ def promo(
 def storyboard(
     plan_path: Annotated[Path, typer.Argument(metavar="PLAN", help="Promo plan JSON where every scene carries its own asset.")],
     output_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory.")] = Path("outputs/storyboard"),
-    duration: Annotated[float, typer.Option("--duration", "-d", min=10, max=300, help="Target duration; scenes stretch toward it when narration runs short.")] = 75.0,
+    duration: Annotated[float, typer.Option("--duration", "-d", min=10, max=3600, help="Target duration; scenes stretch toward it when narration runs short. A storyboard is as long as its narration — this is a floor, not a cap.")] = 75.0,
     mode: Annotated[OutputMode, typer.Option("--mode", help="Frame: original (16:9) or a vertical mode.")] = "original",
     render_style: Annotated[RenderStyle, typer.Option("--render-style", help="Visual style: viral or clean.")] = "clean",
     language: Annotated[str | None, typer.Option("--language", help="Voiceover language (defaults to the plan's).")] = None,
@@ -221,7 +226,7 @@ def storyboard(
     music_file: Annotated[Path | None, typer.Option("--music-file", help="Use a local music file instead of searching.")] = None,
     music_volume: Annotated[float, typer.Option("--music-volume", min=0.0, max=1.0, help="Music bed volume before ducking.")] = 0.50,
     video_provider: Annotated[VideoProvider, typer.Option("--video-provider", help="Engine for generated video scenes: omni (Gemini) or seedance (fal/Ark).")] = "omni",
-    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini) or freesound (search licensed tracks).")] = "lyria",
+    music_provider: Annotated[MusicProvider, typer.Option("--music-provider", help="Music bed: lyria (generate with Gemini), acestep (generate locally, composed at the length of the edit), or freesound (search licensed tracks).")] = "lyria",
     no_scene_audio: Annotated[bool, typer.Option("--no-scene-audio", help="Drop generated scenes' own soundtracks instead of mixing them under the narration.")] = False,
     scene_audio_volume: Annotated[float, typer.Option("--scene-audio-volume", min=0.0, max=1.0, help="Level of each generated scene's own soundtrack (after loudness matching, before ducking).")] = 0.18,
     no_beat_sync: Annotated[bool, typer.Option("--no-beat-sync", help="Keep cuts where the narration puts them instead of snapping them to the music's beats.")] = False,
@@ -321,6 +326,7 @@ def still(
     output: Annotated[Path, typer.Option("--out", "-o", help="Where to write the still.")] = Path("still.png"),
     aspect_ratio: Annotated[str, typer.Option("--aspect", help="Frame shape: 16:9, 9:16, 1:1.")] = "16:9",
     model: Annotated[str, typer.Option("--model", help="Image model.")] = DEFAULT_IMAGE_MODEL,
+    reference: Annotated[list[Path], typer.Option("--reference", "-r", help="Image handed to the model alongside the prompt — a screenshot to put on a monitor, a still to keep a face consistent. Repeatable.")] = [],
     force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
 ) -> None:
     """Generate one still with Nano Banana.
@@ -334,11 +340,86 @@ def still(
     if output.exists() and not force:
         console.print(f"[yellow]{output} already exists; pass --force to replace it.[/yellow]")
         raise typer.Exit(1)
-    generate_image(prompt, output, model=model, aspect_ratio=aspect_ratio)
+    generate_image(prompt, output, model=model, aspect_ratio=aspect_ratio, references=reference)
     # The image models answer in whatever container they like, so a file named
     # .png is often a JPEG. Everything downstream sniffs content rather than
     # trusting the suffix, but say what actually landed rather than imply PNG.
     console.print(f"Wrote {output} ({_describe_image(output)})")
+
+
+@app.command("review")
+def review_video(
+    video: Annotated[Path, typer.Argument(help="The cut to review — usually out/video/promo.mp4.")],
+    port: Annotated[int, typer.Option("--port", help="Local port for the player.")] = 8731,
+    output_dir: Annotated[Path | None, typer.Option("--out", "-o", help="Where feedback lands (default: feedback/ beside the video).")] = None,
+    model: Annotated[str, typer.Option("--model", help="WhisperX model for the spoken notes.")] = DEFAULT_WHISPER_MODEL,
+    language: Annotated[str | None, typer.Option("--language", help="Force the note language (e.g. fr) instead of detecting it.")] = None,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Don't open a browser window.")] = False,
+) -> None:
+    """Watch a cut and record spoken notes against it.
+
+    Space pauses the film and records; space again transcribes it and files the
+    note with its timecode, the frame on screen, and — via the render's timing
+    manifest — the scene and the asset that made it. What comes out is a work
+    list grouped by scene, not a page of comments someone has to place.
+    """
+    try:
+        serve_review(
+            video,
+            port=port,
+            out_dir=output_dir,
+            model=model,
+            language=language,
+            open_browser=not no_browser,
+        )
+    except ReviewError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+
+@app.command("capture")
+def capture_screens(
+    shot_list: Annotated[Path, typer.Argument(help="JSON shot list: base URL, fixtures, and the shots to record.")],
+    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Where the clips and manifest land.")] = Path("out/screens"),
+    only: Annotated[list[str], typer.Option("--only", help="Record just this shot; repeatable.")] = [],
+) -> None:
+    """Record a running web app as film footage.
+
+    The product scenes of a demo are most convincing when they are the product:
+    real routes, real chrome, a cursor that moves like a hand. The app needs to
+    be serving, and the shot list says how to answer its API.
+    """
+    try:
+        results = capture_shots(shot_list, output_dir, only=list(only) or None)
+    except MotionUnavailable as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    for result in results:
+        console.print(f"  {result.name}: {result.duration:.1f}s -> {result.file}")
+    console.print(f"Recorded {len(results)} shot(s); manifest at {output_dir / 'shots.json'}")
+
+
+@app.command("motion")
+def motion_scene(
+    fragment: Annotated[Path, typer.Argument(help="HTML scene fragment — usually one <div class=\"stage\">.")],
+    output: Annotated[Path, typer.Option("--out", "-o", help="Where to write the clip.")] = Path("motion.mp4"),
+    seconds: Annotated[float, typer.Option("--seconds", "-s", min=0.5, help="How long the scene plays.")] = 10.0,
+    css: Annotated[list[Path], typer.Option("--css", help="Project stylesheet layered over the motion kit; repeatable.")] = [],
+    keep_document: Annotated[bool, typer.Option("--keep-document", help="Leave the wrapped HTML beside the fragment, to open in a browser.")] = False,
+) -> None:
+    """Render one built scene — a diagram, a flow, a mockup — to video.
+
+    The film's storyboard renders these itself: a `motion` asset points at a
+    fragment and clipcli records it while assembling. This command is for
+    authoring, where re-recording one scene beats rebuilding the montage to see
+    whether the timing lands.
+    """
+    try:
+        clip = render_motion_scene(fragment, output, seconds=seconds, css=css)
+    except MotionUnavailable as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    console.print(f"Wrote {clip} ({seconds:.1f}s)")
 
 
 @app.command()

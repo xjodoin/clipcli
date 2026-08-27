@@ -168,3 +168,39 @@ def test_download_polls_a_uri_delivery_until_active(monkeypatch, tmp_path: Path)
 
     assert captured["polled"] == "files/xyz"
     assert output.read_bytes() == b"MP4BYTES"
+
+
+def test_omni_is_seeded_with_the_still_at_full_resolution(tmp_path, monkeypatch) -> None:
+    """Detail in the seed is detail in the shot. Omni reads the file itself and
+    has no inline-payload ceiling, so downscaling it — a workaround for fal's
+    403 on big data URIs — only costs quality."""
+    from clipcli import promo
+    from clipcli.models import PromoAsset
+
+    seed = tmp_path / "still.png"
+    seed.write_bytes(b"\x89PNG\r\n\x1a\n")
+    seen: dict = {}
+
+    class _Client:
+        def create_video(self, prompt, **kwargs):
+            seen["image_url"] = prompt.image_url
+            return "video"
+
+        def download(self, video, output):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"mp4")
+            return output
+
+    monkeypatch.setattr(promo, "OmniClient", lambda: _Client())
+    monkeypatch.setattr(
+        promo.ffmpeg, "compact_image_data_uri", lambda *a, **k: "data:image/jpeg;base64,SHRUNK"
+    )
+    asset = PromoAsset(kind="video", value="a slow push in", image=str(seed))
+
+    promo._resolve_video_asset(asset, 1, tmp_path, "original", "omni", "")
+    assert seen["image_url"] == str(seed)
+
+    # SeedDance still gets the compacted copy, because fal rejects the big one.
+    monkeypatch.setattr(promo, "SeedDanceClient", lambda: _Client())
+    promo._resolve_video_asset(asset, 2, tmp_path, "original", "seedance", "")
+    assert seen["image_url"] == "data:image/jpeg;base64,SHRUNK"

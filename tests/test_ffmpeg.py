@@ -314,3 +314,37 @@ def test_render_video_segment_skips_bar_detection_by_default(monkeypatch, tmp_pa
     )
 
     ffmpeg.render_video_segment(Path("screen.mp4"), tmp_path / "seg.mp4", duration=4.0)
+
+
+def test_the_montage_always_lands_on_8_bit_4_2_0(tmp_path: Path, monkeypatch) -> None:
+    """libass renders into yuva444p and x264 will encode that as High 4:4:4
+    Predictive, which no common player decodes in hardware — the export then
+    stutters and smears in QuickTime and reads as compression artefacts."""
+    captured: dict = {}
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: captured.update(command=command))
+    monkeypatch.setattr(ffmpeg, "probe_duration", lambda path: 5.0)
+
+    segments = []
+    for index in range(2):
+        segment = tmp_path / f"{index}.mp4"
+        segment.write_bytes(b"x")
+        segments.append(segment)
+
+    ffmpeg.concat_montage(segments, tmp_path / "out.mp4", captions=tmp_path / "c.ass")
+
+    filters = captured["command"][captured["command"].index("-filter_complex") + 1]
+    assert "subtitles=" in filters
+    assert filters.index("subtitles=") < filters.index("format=yuv420p")
+
+
+def test_the_montage_lands_on_4_2_0_even_without_captions(tmp_path: Path, monkeypatch) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(ffmpeg, "run", lambda command, timeout=None: captured.update(command=command))
+    monkeypatch.setattr(ffmpeg, "probe_duration", lambda path: 5.0)
+    segment = tmp_path / "0.mp4"
+    segment.write_bytes(b"x")
+
+    ffmpeg.concat_montage([segment], tmp_path / "out.mp4")
+
+    filters = captured["command"][captured["command"].index("-filter_complex") + 1]
+    assert "format=yuv420p" in filters

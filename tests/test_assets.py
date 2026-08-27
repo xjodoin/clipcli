@@ -329,3 +329,58 @@ def test_resolve_video_asset_defaults_to_omni(monkeypatch, tmp_path: Path) -> No
     assert output == tmp_path / "work" / "assets" / "02.mp4"
     assert captured["ratio"] == "16:9"
     assert captured["prompt"].prompt == "slow push in"
+
+
+def test_reference_images_are_sent_alongside_the_prompt(tmp_path, monkeypatch) -> None:
+    """Describing a specific interface in words gets a plausible interface;
+    handing the model the real screenshot gets that one."""
+    from clipcli import assets
+
+    reference = tmp_path / "roster.png"
+    reference.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    captured: dict = {}
+
+    class _Part:
+        @staticmethod
+        def from_bytes(*, data, mime_type):
+            return {"data": data, "mime_type": mime_type}
+
+    class _Types:
+        Part = _Part
+
+        class GenerateContentConfig:
+            def __init__(self, **kwargs):
+                pass
+
+        class ImageConfig:
+            def __init__(self, **kwargs):
+                pass
+
+    class _Models:
+        def generate_content(self, *, model, contents, config):
+            captured["contents"] = contents
+            part = type("P", (), {"inline_data": type("I", (), {"mime_type": "image/png", "data": b"IMG"})})
+            content = type("C", (), {"parts": [part]})
+            return type("R", (), {"candidates": [type("Cand", (), {"content": content})]})
+
+    class _Client:
+        def __init__(self, **kwargs):
+            self.models = _Models()
+
+    monkeypatch.setattr(assets, "_import_genai", lambda: (type("G", (), {"Client": _Client}), _Types), raising=False)
+    monkeypatch.setitem(
+        __import__("sys").modules, "google.genai",
+        type("M", (), {"types": _Types}),
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules, "google",
+        type("G", (), {"genai": type("GG", (), {"Client": _Client, "types": _Types})}),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+
+    assets.generate_image("a clinician at a monitor", tmp_path / "out.png", references=[reference])
+
+    contents = captured["contents"]
+    assert contents[0] == "a clinician at a monitor"
+    assert contents[1]["mime_type"] == "image/png"
+    assert contents[1]["data"].startswith(b"\x89PNG")

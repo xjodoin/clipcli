@@ -1,0 +1,435 @@
+/*
+ * clipcli motion kit — the design system for built scenes.
+ *
+ * A "motion scene" is an HTML fragment clipcli renders to video: the beats a
+ * product demo can't screen-record, like a system-layer diagram, a data flow, a
+ * loop, or a phone the recorder can't drive. clipcli wraps the fragment in a
+ * document with this sheet and kit.js, plays it once, and records the result.
+ *
+ * Timing model: everything animatable starts hidden and plays exactly once when
+ * the renderer adds `.play` to <body>. An element's `data-at` (seconds) becomes
+ * its animation-delay, so a scene's choreography is readable in the markup and
+ * can be matched to narration without a JS timeline.
+ *
+ * Every color is a custom property on :root. A film overrides them (and adds its
+ * own rules) with a project stylesheet: `motion_css` in the plan, or
+ * `clipcli motion --css`.
+ */
+
+:root {
+    /* Brand. Navy ground and teal accent are clipcli's caption plate colors, so
+       diagrams and burned-in key messages read as one design. */
+    --ink: #0E1320;
+    --ink-2: #141B2B;
+    --ink-3: #1B2438;
+    --line: #2A3550;
+    --teal: #1FB6A6;
+    --teal-dim: rgba(31, 182, 166, 0.18);
+    --text: #EEF2F8;
+    --muted: #93A0B8;
+    --white: #FFFFFF;
+    /* Third-party systems are deliberately neutral, so a diagram that includes
+       someone else's product doesn't read as co-branded. */
+    --epic: #7C8CA8;
+    --warn: #E8A33D;
+    --alert: #E2604A;
+    --good: #4CC38A;
+    --radius: 14px;
+    --font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+}
+
+/* A faint grid and a corner glow keep large flat areas from banding in H.264. */
+body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image:
+        linear-gradient(rgba(42, 53, 80, 0.30) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(42, 53, 80, 0.30) 1px, transparent 1px);
+    background-size: 60px 60px;
+    mask-image: radial-gradient(ellipse 80% 70% at 50% 45%, #000 30%, transparent 100%);
+    pointer-events: none;
+}
+body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(ellipse 60% 55% at 50% 42%, rgba(31, 182, 166, 0.10), transparent 70%);
+    pointer-events: none;
+}
+
+.stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    padding: 90px 120px;
+    display: flex;
+    flex-direction: column;
+    z-index: 1;
+}
+/* The lower ~200px carries the burned-in key message and captions. Scene content
+   stays above it, so nothing important is ever covered by the plate. */
+.stage.captioned { padding-bottom: 250px; }
+/* Fill the frame rather than hugging the top: content pinned to the top-left
+   with dead space beneath it is the shape that reads as a slide. */
+.stage.center { justify-content: center; }
+.stage.center > h1, .stage.center > .eyebrow { flex: none; }
+
+.eyebrow {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--teal);
+    margin-bottom: 14px;
+}
+h1 { font-size: 58px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; }
+h2 { font-size: 34px; font-weight: 650; letter-spacing: -0.01em; }
+.sub { font-size: 26px; color: var(--muted); margin-top: 12px; font-weight: 450; }
+
+/* --- building blocks ---------------------------------------------------- */
+
+.card {
+    background: linear-gradient(180deg, var(--ink-2), var(--ink-3));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 26px 30px;
+}
+.card.accent { border-color: var(--teal); box-shadow: 0 0 0 1px var(--teal-dim), 0 18px 50px rgba(0, 0, 0, 0.45); }
+
+/* A named system in an ecosystem stack. `.own` marks the product being sold. */
+.layer {
+    display: flex;
+    align-items: center;
+    gap: 28px;
+    padding: 24px 34px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: rgba(20, 27, 43, 0.9);
+}
+.layer .name { font-size: 34px; font-weight: 700; min-width: 300px; display: flex; align-items: center; gap: 16px; }
+.layer .role { font-size: 25px; color: var(--muted); }
+.layer.own { border-color: var(--teal); background: linear-gradient(90deg, rgba(31, 182, 166, 0.16), rgba(20, 27, 43, 0.9) 60%); }
+.layer.own .name { color: var(--teal); }
+.layer.vendor .name { color: var(--epic); }
+
+.pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 26px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--ink-2);
+    font-size: 24px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.pill.on { border-color: var(--teal); color: var(--teal); background: rgba(31, 182, 166, 0.12); }
+.pill.done { border-color: var(--good); color: var(--good); }
+
+/* An icon takes the colour of the text it sits with, so it never needs its own
+   palette rule. Sized to the line it labels rather than to a fixed box. */
+.ico { width: 1.5em; height: 1.5em; flex: none; stroke: currentColor; fill: none;
+       stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.ico.lg { width: 2.4em; height: 2.4em; stroke-width: 1.5; }
+.ico.dim { color: var(--muted); }
+.ico.hot { color: var(--teal); }
+
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 20px;
+    border-radius: 12px;
+    background: rgba(31, 182, 166, 0.10);
+    border: 1px solid var(--teal-dim);
+    font-size: 23px;
+    color: var(--text);
+}
+/* An icon inside a chip gets a tinted badge. A row of labelled rectangles reads
+   as a slide; a row of marks reads as a designed frame. */
+.chip .ico {
+    width: 22px; height: 22px; padding: 8px;
+    border-radius: 10px;
+    background: rgba(31, 182, 166, 0.16);
+    box-sizing: content-box;
+    color: var(--teal);
+}
+
+.metric { display: flex; flex-direction: column; gap: 8px; }
+.metric .label { font-size: 21px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.metric .value { font-size: 46px; font-weight: 700; }
+.metric .value.up { color: var(--alert); }
+.metric .value.down { color: var(--warn); }
+.metric .value.ok { color: var(--good); }
+
+.foot {
+    position: absolute;
+    left: 120px;
+    bottom: 42px;
+    font-size: 19px;
+    color: var(--muted);
+    opacity: 0.85;
+    max-width: 1400px;
+}
+.stage.captioned .foot { bottom: 290px; }
+
+/* Position a block by its centre on the stage grid.
+   Never put a positioning `transform` on the same element as `data-anim`: the
+   animation sets `transform` too, and its keyframes replace the translate the
+   moment it plays — the block silently jumps to being positioned by its corner.
+   Wrap instead: `.at` positions, the child animates. */
+.at { position: absolute; transform: translate(-50%, -50%); }
+
+/* Connector overlay. Paths are drawn in stage coordinates (the frame is exactly
+   1920x1080), so a wire between two laid-out blocks is written where it looks. */
+.wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.wires path, .wires line, .wires circle, .wires ellipse { fill: none; stroke: var(--line); stroke-width: 3; }
+.wires .hot { stroke: var(--teal); }
+.wires .soft { stroke: var(--line); stroke-dasharray: 8 10; }
+.wires text { fill: var(--muted); font-size: 21px; font-family: var(--font); stroke: none; }
+.wires text.hot { fill: var(--teal); stroke: none; }
+
+/* A logo supplied as dark artwork on an opaque white background — which is most
+   brand PNGs — dropped onto a dark scene. Inverting turns the white ground black
+   and the mark light; screen blending then drops the black. Prefer a real
+   transparent asset when there is one. */
+.logo-key { filter: invert(1); mix-blend-mode: screen; }
+
+/* An inline connector *between* two laid-out blocks. Prefer this to the overlay
+   above: it positions itself, so editing the blocks either side can't leave a
+   wire pointing at nothing. */
+.wire { flex: none; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.wire svg { display: block; overflow: visible; }
+.wire svg path, .wire svg line { fill: none; stroke: var(--line); stroke-width: 3; }
+.wire svg .hot { stroke: var(--teal); }
+.wire .label { font-size: 21px; color: var(--muted); text-align: center; max-width: 300px; line-height: 1.35; }
+.wire .label.hot { color: var(--teal); }
+
+/* --- phone -------------------------------------------------------------- */
+
+/* A phone mockup, for the beats a native app can't be screen-recorded for.
+   Show the real app's information architecture here, not invented features. */
+.phone {
+    width: 430px;
+    height: 880px;
+    /* A phone beside other content: `zoom` shrinks the layout box too, so the
+       row stays inside the frame instead of overflowing under the captions. */
+    border-radius: 54px;
+    background: #05070C;
+    border: 10px solid #202A3E;
+    box-shadow: 0 40px 90px rgba(0, 0, 0, 0.55);
+    padding: 18px 14px;
+    position: relative;
+    overflow: hidden;
+    flex: none;
+}
+.phone .screen {
+    width: 100%;
+    height: 100%;
+    border-radius: 40px;
+    background: #F5F7FB;
+    color: #16203A;
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+}
+.phone.beside { zoom: 0.8; }
+.phone .notch {
+    position: absolute;
+    top: 22px; left: 50%;
+    transform: translateX(-50%);
+    width: 128px; height: 26px;
+    border-radius: 999px;
+    background: #05070C;
+    z-index: 5;
+}
+.phone .bar {
+    padding: 44px 26px 18px;
+    background: linear-gradient(160deg, #10233A, #123F44);
+    color: var(--white);
+}
+.phone .bar .hello { font-size: 27px; font-weight: 700; }
+.phone .bar .day { font-size: 19px; opacity: 0.75; margin-top: 4px; }
+.phone .body { padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; }
+/* A screen showing a notification starts its content below it, so nothing is
+   left half-covered — which reads as a collision rather than as an overlay. */
+.phone:has(.toast) .body { padding-top: 116px; }
+.phone .row {
+    display: flex; align-items: center; gap: 14px;
+    background: var(--white);
+    border: 1px solid #E1E7F0;
+    border-radius: 14px;
+    padding: 18px 18px;
+    font-size: 21px;
+    font-weight: 600;
+    box-shadow: 0 2px 10px rgba(16, 35, 58, 0.05);
+}
+.phone .row .tick {
+    width: 30px; height: 30px; border-radius: 999px;
+    border: 2px solid #C6D0E0;
+    flex: none;
+    display: grid; place-items: center;
+    font-size: 18px; color: transparent;
+}
+.phone .row.done { border-color: rgba(76, 195, 138, 0.6); }
+.phone .row.done .tick { border-color: var(--good); background: var(--good); color: var(--white); }
+/* Row text goes in `.txt` so a second line sits under the label rather than
+   becoming another flex item beside it. */
+.phone .row .txt { flex: 1; min-width: 0; }
+.phone .row .sub2 { font-size: 17px; font-weight: 500; color: #6C7A93; display: block; margin-top: 3px; }
+/* The app's primary action. A film's brand layer gives it the product's color. */
+.phone .row.cta { justify-content: center; font-weight: 700; }
+.phone .note {
+    background: #10233A; color: var(--white);
+    border-radius: 14px; padding: 18px 20px; font-size: 20px; line-height: 1.35;
+}
+
+/* A push notification over the app. It sits below the header rather than across
+   it: laid over the top edge it covers the screen's own title, which reads as a
+   layout bug rather than as a notification. */
+.toast {
+    position: absolute;
+    top: 122px; left: 24px; right: 24px;
+    background: rgba(255, 255, 255, 0.96);
+    color: #16203A;
+    border-radius: 18px;
+    padding: 16px 20px;
+    font-size: 20px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.4);
+    z-index: 6;
+}
+.toast .app { font-size: 16px; font-weight: 700; color: var(--teal); text-transform: uppercase; letter-spacing: 0.08em; }
+
+/* --- clinician surfaces ------------------------------------------------- */
+
+/* Neutral browser/desktop chrome. Keep third-party software unbranded: a name
+   in a tab label reads as a conceptual action, a fake vendor UI reads as a claim. */
+.window {
+    background: #0B1120;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 30px 70px rgba(0, 0, 0, 0.5);
+}
+.window .chrome {
+    display: flex; align-items: center; gap: 14px;
+    padding: 16px 22px;
+    background: #10182A;
+    border-bottom: 1px solid var(--line);
+    font-size: 20px; color: var(--muted);
+}
+.window .dot { width: 13px; height: 13px; border-radius: 999px; background: #33405C; }
+.window .tab {
+    padding: 8px 18px; border-radius: 8px; background: #1A2438; color: var(--text);
+    font-size: 19px; font-weight: 600;
+}
+.window .tab.on { background: rgba(31, 182, 166, 0.16); color: var(--teal); }
+.window .pane { padding: 30px 34px; }
+
+.alertcard {
+    display: flex; gap: 20px; align-items: flex-start;
+    border-left: 5px solid var(--alert);
+    background: rgba(226, 96, 74, 0.10);
+    border-radius: 12px;
+    padding: 22px 26px;
+}
+.alertcard.prom { border-left-color: var(--warn); background: rgba(232, 163, 61, 0.10); }
+.alertcard .t { font-size: 27px; font-weight: 700; }
+.alertcard .d { font-size: 21px; color: var(--muted); margin-top: 6px; }
+
+table.grid { width: 100%; border-collapse: collapse; font-size: 22px; }
+table.grid th {
+    text-align: left; padding: 14px 16px; color: var(--muted);
+    font-size: 19px; text-transform: uppercase; letter-spacing: 0.06em;
+    border-bottom: 1px solid var(--line);
+}
+table.grid td { padding: 16px; border-bottom: 1px solid rgba(42, 53, 80, 0.6); }
+table.grid tr:last-child td { border-bottom: none; }
+
+/* --- animation ---------------------------------------------------------- */
+
+/* Nothing moves until the renderer says so, so a slow first paint can never eat
+   the opening of a shot. */
+[data-anim] { opacity: 0; }
+body.play [data-anim] {
+    animation-duration: 0.75s;
+    animation-fill-mode: both;
+    animation-timing-function: cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+body.play [data-anim='fade'] { animation-name: fade; }
+body.play [data-anim='up'] { animation-name: up; }
+body.play [data-anim='left'] { animation-name: left; }
+body.play [data-anim='right'] { animation-name: right; }
+body.play [data-anim='pop'] { animation-name: pop; animation-duration: 0.55s; }
+
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes up { from { opacity: 0; transform: translateY(38px); } to { opacity: 1; transform: none; } }
+@keyframes left { from { opacity: 0; transform: translateX(-48px); } to { opacity: 1; transform: none; } }
+@keyframes right { from { opacity: 0; transform: translateX(48px); } to { opacity: 1; transform: none; } }
+@keyframes pop { from { opacity: 0; transform: scale(0.9); } to { opacity: 1; transform: scale(1); } }
+
+/* A bare <svg> path defaults to a black fill, which turns a chart line into a
+   blob. Shapes that really are filled (an arrowhead) say so with an inline
+   style, which wins over this. */
+.stage svg path { fill: none; }
+
+/* Connectors draw themselves; `pathLength="1"` in the markup makes the dash math
+   independent of the path's real length. */
+/* A connector is hidden by its own dash offset before it draws, so it opts out
+   of the `[data-anim]` opacity gate — which the draw animation never restores. */
+svg .draw { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 1; }
+body.play svg .draw { animation: draw 0.9s cubic-bezier(0.4, 0, 0.2, 1) both; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+
+/* A packet travelling along a drawn connector: the film's verb for "data moves". */
+svg .flow { stroke-dasharray: 0.04 0.08; stroke-dashoffset: 0; opacity: 0; }
+body.play svg .flow { animation: flowin 0.4s both, flow 2.2s linear infinite; }
+@keyframes flowin { to { opacity: 1; } }
+@keyframes flow { to { stroke-dashoffset: -1.2; } }
+
+/* A bar or line chart growing to its value. Height/width come from the markup. */
+body.play .grow { animation: grow 1.1s cubic-bezier(0.3, 0.9, 0.3, 1) both; transform-origin: bottom; }
+@keyframes grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+/* The same move sideways, for a meter or a progress bar. */
+body.play .grow.x { animation-name: growx; transform-origin: left; }
+@keyframes growx { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+/* A vertical connector that grows from the step above it. A bar rather than an
+   SVG, so it aligns itself inside a grid cell. */
+.tick-line { width: 3px; height: 64px; background: var(--teal); transform-origin: top; border-radius: 2px; }
+body.play .tick-line { animation-name: growdown; }
+@keyframes growdown { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+
+/* A slow drift on a whole block, so long-held diagram shots aren't frozen. */
+body.play .drift { animation: drift 14s ease-in-out both; }
+@keyframes drift { from { transform: scale(1); } to { transform: scale(1.045); } }
+
+.pulse { position: relative; }
+body.play .pulse::after {
+    content: '';
+    position: absolute; inset: -8px;
+    border-radius: inherit;
+    border: 2px solid var(--teal);
+    opacity: 0;
+    animation: pulse 2.4s ease-out infinite;
+}
+@keyframes pulse {
+    0% { opacity: 0.9; transform: scale(1); }
+    70% { opacity: 0; transform: scale(1.06); }
+    100% { opacity: 0; }
+}

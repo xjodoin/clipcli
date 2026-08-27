@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>clipcli review</title>
+<style>
+/*
+ * The review player. Two jobs: play the cut, and capture a spoken note without
+ * the reviewer losing their place — so the whole surface is built around one
+ * key. Space records; everything else is feedback already given.
+ */
+:root {
+    --ink: #0F172A; --ink-2: #1E293B; --ink-3: #263449; --line: #475569;
+    --accent: #A599F5; --accent-solid: #7B68EE;
+    --text: #F1F5F9; --muted: #94A3B8; --rec: #FCA5A5; --good: #86EFAC;
+    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: var(--ink); color: var(--text); font-family: var(--font); height: 100vh; display: flex; }
+
+main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 20px 24px; gap: 14px; }
+video { width: 100%; background: #000; border-radius: 12px; min-height: 0; flex: 1; object-fit: contain; }
+
+.bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.time { font-variant-numeric: tabular-nums; font-size: 15px; color: var(--muted); }
+.scene {
+    font: inherit; font-size: 15px; padding: 7px 14px; border-radius: 8px;
+    background: rgba(123, 104, 238, 0.14); border: 1px solid rgba(123, 104, 238, 0.4);
+    color: var(--accent); max-width: 46ch; cursor: pointer;
+    appearance: none; -webkit-appearance: none; padding-right: 30px;
+    /* The caret, drawn rather than fetched — the page has no network. */
+    background-image: linear-gradient(45deg, transparent 50%, var(--accent) 50%),
+                      linear-gradient(135deg, var(--accent) 50%, transparent 50%);
+    background-position: right 15px center, right 10px center;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+}
+.scene:focus { outline: none; border-color: var(--accent); }
+.scene option { background: var(--ink-2); color: var(--text); }
+button {
+    font: inherit; font-size: 15px; font-weight: 600; color: var(--text);
+    background: var(--ink-2); border: 1px solid var(--line); border-radius: 9px;
+    padding: 9px 16px; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent-solid); border-color: var(--accent-solid); }
+button.recording { background: #7F1D1D; border-color: var(--rec); color: #FEE2E2; }
+button:disabled { opacity: 0.45; cursor: default; }
+#typed {
+    font: inherit; font-size: 14px; color: var(--text); background: var(--ink-2);
+    border: 1px solid var(--line); border-radius: 9px; padding: 9px 14px; width: 300px;
+}
+#typed:focus { outline: none; border-color: var(--accent); }
+.hint { font-size: 13px; color: var(--muted); }
+.hint kbd {
+    background: var(--ink-3); border: 1px solid var(--line); border-bottom-width: 2px;
+    border-radius: 5px; padding: 1px 6px; font: inherit; font-size: 12px;
+}
+
+/* The recording state has to be unmistakable — you are looking at the video, not
+   at the button, and a note you thought you recorded is worse than no note. */
+.recdot { width: 11px; height: 11px; border-radius: 50%; background: var(--rec); animation: pulse 1.1s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+aside {
+    width: 400px; flex: none; border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; background: var(--ink-2);
+}
+aside header { padding: 18px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 10px; }
+aside header h1 { font-size: 17px; font-weight: 700; }
+aside header .count { font-size: 13px; color: var(--muted); margin-left: auto; }
+#notes { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.note { background: var(--ink-3); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; }
+.note:hover { border-color: var(--accent); }
+.note .meta { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--muted); }
+.note .del {
+    margin-left: auto; background: none; border: 0; color: var(--muted);
+    font-size: 15px; line-height: 1; padding: 2px 4px; cursor: pointer;
+}
+.note .del:hover { color: var(--rec); }
+.note .at { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+.note .text { margin-top: 7px; font-size: 14px; line-height: 1.45; }
+.note .text.pending { color: var(--muted); font-style: italic; }
+.note img { width: 100%; border-radius: 6px; margin-top: 9px; display: block; }
+aside footer { padding: 14px 20px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 10px; }
+button.finish { background: var(--ink-3); border-color: var(--accent); color: var(--accent); }
+button.finish:hover { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+.done { color: var(--good); line-height: 1.6; }
+.done code { color: var(--text); word-break: break-all; font-size: 12px; }
+body.over main { opacity: 0.45; pointer-events: none; }
+aside footer .file { color: var(--good); word-break: break-all; }
+.empty { color: var(--muted); font-size: 14px; padding: 24px 8px; text-align: center; line-height: 1.6; }
+</style>
+</head>
+<body>
+<main>
+    <video id="v" controls preload="metadata"></video>
+    <div class="bar">
+        <button id="rec" class="primary">Record a note</button>
+        <span id="recstate" class="bar" style="display:none"><span class="recdot"></span><span class="time" id="reclen">0.0s</span></span>
+        <span class="time" id="clock">0:00 / 0:00</span>
+        <select class="scene" id="scene" title="Jump to a scene"><option>—</option></select>
+        <input id="typed" placeholder="…or type a note and press enter" autocomplete="off">
+        <span class="hint"><kbd>space</kbd> record · <kbd>k</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> 5s · <kbd>[</kbd><kbd>]</kbd> scene</span>
+    </div>
+</main>
+<aside>
+    <header><h1>Feedback</h1><span class="count" id="count">0 notes</span></header>
+    <div id="notes"><div class="empty">Press <kbd>space</kbd> while watching.<br>The film pauses, you talk, space again to stop.</div></div>
+    <footer>
+        <button id="finish" class="finish">Finish review</button>
+        <div id="outline">Writing to <span class="file" id="out">…</span></div>
+        <div id="done" class="done" hidden></div>
+    </footer>
+</aside>
+
+<script>
+const state = { timing: null, notes: [], recorder: null, startedAt: 0, tick: null };
+const video = document.getElementById('v');
+const el = (id) => document.getElementById(id);
+
+const fmt = (s) => {
+    if (!isFinite(s)) return '0:00';
+    const m = Math.floor(s / 60);
+    return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+};
+
+/** Which scene owns this second — the reason a note can name a file. */
+const sceneAt = (t) => (state.timing?.scenes || []).find((s) => t >= s.start && t < s.end) || null;
+
+async function boot() {
+    const meta = await (await fetch('/api/session')).json();
+    state.timing = meta.timing;
+    video.src = meta.video_url;
+    el('out').textContent = meta.out_dir;
+    document.title = `Review — ${meta.timing?.title || meta.video_url}`;
+    for (const note of meta.notes || []) addNote(note, false);
+    fillScenes();
+}
+
+/** The scene list doubles as the navigation: 26 shots is too many to scrub. */
+function fillScenes() {
+    const select = el('scene');
+    const scenes = state.timing?.scenes || [];
+    select.innerHTML = '';
+    if (!scenes.length) {
+        select.innerHTML = '<option>no scene map</option>';
+        select.disabled = true;
+        return;
+    }
+    for (const scene of scenes) {
+        const option = document.createElement('option');
+        option.value = String(scene.index);
+        option.textContent =
+            `${String(scene.index).padStart(2, '0')} · ${fmt(scene.start)} · ${sceneLabel(scene)}`;
+        // What is said over the shot, for picking the right one by ear.
+        option.title = scene.vo || scene.key_message || '';
+        select.append(option);
+    }
+}
+
+const sceneByIndex = (index) => (state.timing?.scenes || []).find((s) => s.index === index);
+
+/** A short name for a scene.
+ *
+ * Built and captured scenes are files, so the basename is the right label. A
+ * generated shot's "asset" is its prompt — a paragraph — so it shows the seed
+ * still it animates, or the first few words. */
+function sceneLabel(scene) {
+    if (!scene) return '';
+    const file = scene.asset_image || ((scene.asset || '').includes('/') && !(scene.asset || '').includes(' ') ? scene.asset : '');
+    if (file) return file.split('/').pop();
+    const words = (scene.asset || '').trim().split(/\s+/);
+    return words[0] ? words.slice(0, 4).join(' ') + '…' : (scene.asset_kind || '');
+}
+
+function jumpToScene(index) {
+    const scene = sceneByIndex(index);
+    if (!scene) return;
+    video.currentTime = scene.start + 0.05;   // land inside the shot, not on its seam
+    el('scene').value = String(index);
+    video.play();
+}
+
+video.addEventListener('timeupdate', () => {
+    el('clock').textContent = `${fmt(video.currentTime)} / ${fmt(video.duration)}`;
+    const scene = sceneAt(video.currentTime);
+    // Follow the film, but never while the reviewer has the list open.
+    if (scene && document.activeElement !== el('scene')) el('scene').value = String(scene.index);
+});
+
+/** A frame of exactly what the reviewer is looking at, at full render size.
+ *
+ * Waits out a seek in flight first: pressing record the instant after jumping
+ * would otherwise capture whatever was on the canvas before the jump, and a note
+ * filed against the wrong picture is worse than one filed with none. */
+async function grabFrame() {
+    if (video.seeking) {
+        await new Promise((resolve) => {
+            const done = () => { video.removeEventListener('seeked', done); resolve(); };
+            video.addEventListener('seeked', done, { once: true });
+            setTimeout(done, 600);   // never block a note on a stalled seek
+        });
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.82);
+}
+
+async function startRecording() {
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+        alert('No microphone access, so a spoken note cannot be captured:\n' + error.message);
+        return;
+    }
+    // Pause first: talking over the film both drowns the note and drifts the
+    // timestamp away from the thing being commented on.
+    video.pause();
+    const at = video.currentTime;
+    const frame = await grabFrame();
+    const scene = sceneAt(at);
+
+    // Everything this take needs is captured in locals rather than read back off
+    // `state` later. `stop()` is asynchronous: by the time `onstop` runs, the
+    // shared fields have been cleared for the next take, and reading them there
+    // threw — which lost the note silently, after the reviewer had spoken it.
+    const chunks = [];
+    const recorder = new MediaRecorder(stream);
+    const mime = recorder.mimeType || 'audio/webm';
+    recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
+    recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const node = addNote({ at, scene, text: '', pending: true, frame }, true);
+        try {
+            await send(new Blob(chunks, { type: mime }), at, frame, scene, node);
+        } catch (error) {
+            // A note that vanishes is worse than one that says it failed: the
+            // take is already spent and the reviewer has moved on.
+            node.querySelector('.text').classList.remove('pending');
+            node.querySelector('.text').textContent = 'Could not save: ' + error.message;
+        }
+    };
+    recorder.onerror = (event) => alert('Recording failed: ' + (event.error && event.error.message));
+    state.recorder = recorder;
+    recorder.start();
+    state.startedAt = performance.now();
+    el('rec').textContent = 'Stop';
+    el('rec').classList.add('recording');
+    el('recstate').style.display = 'flex';
+    state.tick = setInterval(() => {
+        el('reclen').textContent = `${((performance.now() - state.startedAt) / 1000).toFixed(1)}s`;
+    }, 100);
+}
+
+function stopRecording() {
+    clearInterval(state.tick);
+    el('rec').textContent = 'Record a note';
+    el('rec').classList.remove('recording');
+    el('recstate').style.display = 'none';
+    const recorder = state.recorder;
+    state.recorder = null;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+}
+
+const recording = () => state.recorder && state.recorder.state === 'recording';
+const toggle = () => (recording() ? stopRecording() : startRecording());
+
+async function send(blob, at, frame, scene, node) {
+    const form = new FormData();
+    form.append('audio', blob, 'note.webm');
+    form.append('at', String(at));
+    form.append('frame', frame);
+    form.append('scene', JSON.stringify(scene || {}));
+    try {
+        const response = await fetch('/api/note', { method: 'POST', body: form });
+        if (!response.ok) throw new Error(`server said ${response.status}`);
+        const saved = await response.json();
+        const text = node.querySelector('.text');
+        text.classList.remove('pending');
+        text.textContent = saved.text || '(nothing transcribed — the audio is saved)';
+        if (node.__note) Object.assign(node.__note, saved);
+    } catch (error) {
+        node.querySelector('.text').classList.remove('pending');
+        node.querySelector('.text').textContent = 'Failed to save: ' + error.message;
+    }
+}
+
+function addNote(note, prepend) {
+    const div = document.createElement('div');
+    div.className = 'note';
+    const scene = note.scene && note.scene.index ? `Scene ${note.scene.index}` : 'No scene';
+    const asset = sceneLabel(note.scene);
+    div.innerHTML =
+        `<div class="meta"><span class="at">${fmt(note.at)}</span><span>${scene}</span><span>${asset}</span>` +
+        `<button class="del" title="Delete this note">×</button></div>` +
+        `<div class="text${note.pending ? ' pending' : ''}">` +
+        `${note.pending ? 'transcribing…' : escapeHtml(note.text || '(nothing transcribed — the audio is saved)')}</div>` +
+        (note.frame_url || note.frame
+            ? `<img src="${note.frame_url || note.frame}" alt="">` : '');
+    div.addEventListener('click', (event) => {
+        if (event.target.classList.contains('del')) return;
+        video.currentTime = note.at;
+        video.play();
+    });
+    const del = div.querySelector('.del');
+    if (del) del.addEventListener('click', async () => {
+        // A misfired take is common; leaving it in the file is worse than a
+        // missing note, because someone downstream has to decide what it meant.
+        const form = new FormData();
+        form.append('id', note.id || '');
+        await fetch('/api/delete', { method: 'POST', body: form });
+        div.remove();
+        state.notes = state.notes.filter((item) => item !== note);
+        el('count').textContent = `${state.notes.length} note${state.notes.length === 1 ? '' : 's'}`;
+    });
+    const list = el('notes');
+    if (list.querySelector('.empty')) list.innerHTML = '';
+    prepend ? list.prepend(div) : list.append(div);
+    state.notes.push(note);
+    div.__note = note;
+    el('count').textContent = `${state.notes.length} note${state.notes.length === 1 ? '' : 's'}`;
+    return div;
+}
+
+const escapeHtml = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+el('typed').addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter' || !event.target.value.trim()) return;
+    const text = event.target.value.trim();
+    event.target.value = '';
+    video.pause();
+    const at = video.currentTime;
+    const frame = await grabFrame();
+    const node = addNote({ at, scene: sceneAt(at), text, frame }, true);
+    const form = new FormData();
+    form.append('at', String(at));
+    form.append('text', text);
+    form.append('frame', frame);
+    const saved = await (await fetch('/api/note', { method: 'POST', body: form })).json();
+    Object.assign(node.__note, saved);
+});
+
+el('finish').addEventListener('click', async () => {
+    if (recording()) stopRecording();
+    el('finish').disabled = true;
+    el('finish').textContent = 'Saving…';
+    // Give any note still transcribing a moment to land before the server stops.
+    const pendingNotes = () => document.querySelectorAll('.text.pending').length;
+    for (let waited = 0; pendingNotes() && waited < 60000; waited += 500) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    video.pause();
+    const summary = await (await fetch('/api/finish', { method: 'POST' })).json();
+    document.body.classList.add('over');
+    el('finish').hidden = true;
+    el('outline').hidden = true;
+    const done = el('done');
+    done.hidden = false;
+    done.innerHTML =
+        `<strong>Review saved — ${summary.notes} note${summary.notes === 1 ? '' : 's'}.</strong><br>` +
+        `<code>${summary.markdown}</code><br><code>${summary.json}</code><br>` +
+        `The player has stopped; this tab can be closed.`;
+});
+
+el('rec').addEventListener('click', toggle);
+el('scene').addEventListener('change', (event) => {
+    jumpToScene(Number(event.target.value));
+    // Hand focus back, or the next space opens the dropdown instead of recording.
+    event.target.blur();
+});
+
+/** Step a whole scene at a time — the unit the film is actually edited in. */
+function stepScene(delta) {
+    const scenes = state.timing?.scenes || [];
+    if (!scenes.length) return;
+    const here = sceneAt(video.currentTime);
+    const at = here ? scenes.indexOf(here) : 0;
+    const next = scenes[Math.min(scenes.length - 1, Math.max(0, at + delta))];
+    if (next) jumpToScene(next.index);
+}
+
+document.addEventListener('keydown', (event) => {
+    const tag = event.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (document.body.classList.contains('over')) return;
+    if (event.code === 'Space') { event.preventDefault(); toggle(); }
+    else if (event.key === 'k') { video.paused ? video.play() : video.pause(); }
+    else if (event.key === 'ArrowLeft') { video.currentTime = Math.max(0, video.currentTime - 5); }
+    else if (event.key === 'ArrowRight') { video.currentTime += 5; }
+    else if (event.key === '[') { event.preventDefault(); stepScene(-1); }
+    else if (event.key === ']') { event.preventDefault(); stepScene(1); }
+});
+
+boot();
+</script>
+</body>
+</html>

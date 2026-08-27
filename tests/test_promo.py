@@ -408,3 +408,37 @@ def test_collect_scene_audio_extracts_generated_scene_soundtracks(monkeypatch, t
     # Only the unmuted video scene contributes; the still and the muted scene don't.
     assert extracted == [(work_dir / "assets" / "01.mp4", 5.0)]
     assert ambience == [(work_dir / "segments" / "01-ambience.wav", 0.0)]
+
+
+def test_caption_style_none_drops_key_messages_but_keeps_the_small_print(tmp_path: Path) -> None:
+    """A film whose shots carry their own titles doesn't want a plate repeating
+    them — but a disclaimer says something the picture doesn't, so it stays."""
+    overlay = write_promo_overlays(
+        [(0.0, 3.0, "care continues between visits")],
+        tmp_path / "overlays.ass",
+        width=1920,
+        height=1080,
+        caption_style="none",
+        footnotes=[(0.0, 3.0, "Illustrative future-state workflow.")],
+    )
+    text = overlay.read_text()
+
+    assert "CARE CONTINUES" not in text
+    assert "Illustrative future-state workflow." in text
+
+
+def test_the_caption_font_comes_from_the_plan(tmp_path: Path) -> None:
+    """Captions in Arial over a film set in its own face read as a second design
+    system pasted on top."""
+    overlay = write_promo_overlays(
+        [(0.0, 3.0, "one message")],
+        tmp_path / "overlays.ass",
+        width=1920,
+        height=1080,
+        font="Helvetica Neue",
+    )
+    text = overlay.read_text()
+
+    assert "Style: Key,Helvetica Neue," in text
+    assert "Style: Note,Helvetica Neue," in text
+    assert "Arial" not in text

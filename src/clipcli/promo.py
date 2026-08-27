@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import assets, ffmpeg
+from . import assets, ffmpeg, motion
 from .beats import detect_onsets
 from .captions import write_promo_overlays
 from .document import load_document
@@ -22,6 +23,7 @@ from .models import (
     Transcript,
     VideoProvider,
 )
+from .acestep import generate_music_acestep
 from .music import generate_music
 from .seedance import SeedDanceClient
 from .sound import find_music
@@ -85,6 +87,7 @@ class PromoResult:
     voiceover: list[Path] = field(default_factory=list)
     music: Path | None = None
     duration: float = 0.0
+    timing: Path | None = None
 
 
 @dataclass
@@ -129,7 +132,15 @@ def generate_promo(options: PromoOptions) -> PromoResult:
             _snap_to_beats(timed, onsets, options, video_duration)
 
     segments = [
-        _render_scene_segment(item, index, source, work_dir, options, visual_style=plan.visual_style)
+        _render_scene_segment(
+            item,
+            index,
+            source,
+            work_dir,
+            options,
+            visual_style=plan.visual_style,
+            motion_css=plan.motion_css,
+        )
         for index, item in enumerate(timed, start=1)
     ]
     if options.end_card:
@@ -143,6 +154,7 @@ def generate_promo(options: PromoOptions) -> PromoResult:
 
     total, end_card_start = _montage_timing(timed, options)
     captions = _write_overlays(plan, timed, options, total, end_card_start)
+    timing_path = _write_timing(plan, timed, options, total, end_card_start)
 
     silent = ffmpeg.concat_montage(
         segments,
@@ -177,6 +189,7 @@ def generate_promo(options: PromoOptions) -> PromoResult:
         voiceover=[path for path, _offset in voiceover],
         music=music_path,
         duration=total,
+        timing=timing_path,
     )
 
 
@@ -280,6 +293,7 @@ def _render_scene_segment(
     work_dir: Path,
     options: PromoOptions,
     visual_style: str = "",
+    motion_css: str = "",
 ) -> Path:
     output = work_dir / "segments" / f"{index:02d}.mp4"
     asset = item.scene.asset
@@ -292,6 +306,18 @@ def _render_scene_segment(
             duration=item.duration,
             mode=options.mode,
             crop_x=options.crop_x,
+        )
+    if asset.kind == "motion":
+        # A scene built from HTML: a diagram, a flow, a mockup the product can't
+        # screen-record.
+        return ffmpeg.render_video_segment(
+            _resolve_motion_asset(asset, index, work_dir, item.duration, motion_css),
+            output,
+            duration=item.duration,
+            mode=options.mode,
+            crop_x=options.crop_x,
+            start=asset.start,
+            speed=asset.speed,
         )
     if asset.kind == "clip":
         # A recording we already have on disk — screen capture, stock, a prior render.
@@ -346,6 +372,32 @@ def _render_scene_segment(
         fit=fit,
         card_color=card_color,
         accent=asset.accent,
+    )
+
+
+#: Extra playing time given to every built scene. The montage trims the tail;
+#: a scene that runs out of picture freezes on its last frame instead.
+MOTION_HEADROOM = 0.4
+
+
+def _resolve_motion_asset(
+    asset, index: int, work_dir: Path, duration: float, motion_css: str
+) -> Path:
+    """Render a built scene, reusing the last render when nothing has changed.
+
+    `start` lets two consecutive scenes ride one built scene — the diagram keeps
+    playing while the narration moves on — so the render has to cover the offset
+    as well as the shot.
+    """
+    fragment = Path(asset.value).expanduser().resolve()
+    stylesheets = [Path(motion_css).expanduser().resolve()] if motion_css else []
+    # Named by the scene, not by its position: inserting a shot early in a film
+    # would otherwise re-render every built scene after it.
+    return motion.render_scene_cached(
+        fragment,
+        work_dir / "motion" / f"{fragment.stem}.mp4",
+        seconds=asset.start + duration * asset.speed + MOTION_HEADROOM,
+        css=stylesheets,
     )
 
 
@@ -433,10 +485,17 @@ def _resolve_video_asset(
         seed = Path(asset.image).expanduser().resolve()
         if not seed.exists():
             raise FileNotFoundError(f"Seed image not found: {seed}")
-        # Seeding with the approved still gives SeedDance the exact composition
-        # to animate (image-to-video). Downscale first — fal rejects large
-        # inline data URIs with a 403.
-        image_url = ffmpeg.compact_image_data_uri(seed, work_dir / "assets" / f"{index:02d}-seed")
+        # Seeding with the approved still is what makes the shot animate the
+        # composition someone signed off on, rather than inventing a new one.
+        if provider == "omni":
+            # Omni reads the file directly and has no inline-payload ceiling, so
+            # it gets the still at full resolution. Detail in the seed is detail
+            # in the shot: a downscaled frame comes back softer and drifts more.
+            image_url = str(seed)
+        else:
+            # fal 403s on inline data URIs past ~0.7 MB base64, so SeedDance gets
+            # a compacted copy — enough for composition, which is all it needs.
+            image_url = ffmpeg.compact_image_data_uri(seed, work_dir / "assets" / f"{index:02d}-seed")
     client = OmniClient() if provider == "omni" else SeedDanceClient()
     video = client.create_video(
         BrollPrompt(
@@ -555,6 +614,9 @@ def _resolve_music(
     query = options.music_query or plan.music_query
     if options.music_provider == "lyria":
         return generate_music(query, work_dir / "music", duration=total).path
+    if options.music_provider == "acestep":
+        # Local, and long enough to compose the whole edit rather than loop.
+        return generate_music_acestep(query, work_dir / "music", duration=total).path
     return find_music(query, work_dir / "music", duration=total).path
 
 
@@ -699,6 +761,52 @@ def _montage_timing(timed: list[_TimedScene], options: PromoOptions) -> tuple[fl
     return end_card_start + options.end_card_seconds, end_card_start
 
 
+def _write_timing(
+    plan: PromoPlan,
+    timed: list[_TimedScene],
+    options: PromoOptions,
+    total: float,
+    end_card_start: float,
+) -> Path:
+    """Record where each scene actually lands in the finished film.
+
+    A plan says what the scenes are; only the render knows when they play, since
+    narration length decides duration and beat-sync moves the cuts. Without this,
+    a note about "3:13" can't be traced back to the fragment, clip or prompt that
+    made that second — which is the whole job of `clipcli review`.
+    """
+    scenes = []
+    for index, item in enumerate(timed, start=1):
+        asset = item.scene.asset
+        scenes.append(
+            {
+                "index": index,
+                "start": round(item.montage_start, 3),
+                "end": round(item.montage_start + item.duration, 3),
+                "duration": round(item.duration, 3),
+                "asset_kind": asset.kind if asset else "source",
+                # The file to open when this second of the film is wrong. For a
+                # generated shot that is a prompt, so the seed still — the thing
+                # actually approved — is named alongside it.
+                "asset": asset.value if asset else str(options.source or ""),
+                "asset_image": (asset.image if asset else None) or None,
+                "vo": item.scene.vo,
+                "key_message": item.scene.key_message,
+                "footnote": item.scene.footnote,
+            }
+        )
+    payload = {
+        "title": plan.title,
+        "video": "promo.mp4",
+        "duration": round(total, 3),
+        "end_card_start": round(end_card_start, 3) if options.end_card else None,
+        "scenes": scenes,
+    }
+    path = options.output_dir / "promo-timing.json"
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+    return path
+
+
 def _write_overlays(
     plan: PromoPlan,
     timed: list[_TimedScene],
@@ -736,6 +844,7 @@ def _write_overlays(
         end_end=total if options.end_card else None,
         footnotes=footnotes,
         caption_style=plan.caption_style,
+        font=plan.caption_font,
     )
 
 

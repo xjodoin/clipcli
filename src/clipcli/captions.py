@@ -198,6 +198,7 @@ def write_promo_overlays(
     end_end: float | None = None,
     footnotes: list[tuple[float, float, str]] | None = None,
     caption_style: CaptionStyle = "outline",
+    font: str = "Arial",
 ) -> Path:
     """Write the promo ASS overlay: per-scene key messages plus an end card.
 
@@ -230,26 +231,26 @@ def write_promo_overlays(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
         (
-            f"Style: Key,Arial,{key_size},&H00FFFFFF,&H0000FFFF,&H00101010,{key_back},"
+            f"Style: Key,{font},{key_size},&H00FFFFFF,&H0000FFFF,&H00101010,{key_back},"
             f"-1,0,0,0,100,100,1,0,{key_border},2,{int(width * 0.08)},{int(width * 0.08)},{int(height * 0.085)},1"
         ),
         (
-            f"Style: Note,Arial,{note_size},&H00F0F0F0,&H0000FFFF,&H00101010,&H3020130E,"
+            f"Style: Note,{font},{note_size},&H00F0F0F0,&H0000FFFF,&H00101010,&H3020130E,"
             f"0,0,0,0,100,100,0,0,3,4,0,2,{int(width * 0.08)},{int(width * 0.08)},{int(height * 0.030)},1"
         ),
         (
-            f"Style: Title,Arial,{title_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H66000000,"
+            f"Style: Title,{font},{title_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H66000000,"
             f"-1,0,0,0,100,100,2,0,1,0,0,5,{int(width * 0.06)},{int(width * 0.06)},0,1"
         ),
         (
-            f"Style: Tagline,Arial,{tagline_size},&H00E6D7A8,&H0000FFFF,&H00101010,&H66000000,"
+            f"Style: Tagline,{font},{tagline_size},&H00E6D7A8,&H0000FFFF,&H00101010,&H66000000,"
             f"0,0,0,0,100,100,1,0,1,0,0,5,{int(width * 0.06)},{int(width * 0.06)},0,1"
         ),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    for start, end, text in key_messages:
+    for start, end, text in (key_messages if caption_style != "none" else []):
         message = " ".join(text.split())
         if not message or end <= start:
             continue

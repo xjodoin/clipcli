@@ -8,6 +8,7 @@ visuals — diagrams, mood shots, branding cards — are generated with Nano Ban
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
@@ -52,8 +53,16 @@ def generate_image(
     model: str = DEFAULT_IMAGE_MODEL,
     aspect_ratio: str = "16:9",
     api_key: str | None = None,
+    references: Sequence[Path] = (),
 ) -> Path:
-    """Generate an image with Nano Banana (Gemini image models)."""
+    """Generate an image with Nano Banana (Gemini image models).
+
+    `references` are images the model is given alongside the prompt — a product
+    screenshot to put on a monitor in the shot, a previous still to keep a face
+    consistent, a brand board to match. Describing a specific interface in words
+    gets you a plausible interface; handing the model the real one gets you that
+    one.
+    """
     try:
         from google import genai
         from google.genai import types
@@ -70,9 +79,21 @@ def generate_image(
         config_kwargs["image_config"] = types.ImageConfig(aspect_ratio=aspect_ratio)
     except (TypeError, AttributeError):
         pass
+    # A bare prompt stays a bare prompt: unchanged behaviour for every existing
+    # caller, and one less shape for the SDK to interpret.
+    contents: str | list = prompt
+    if references:
+        contents = [prompt]
+    for reference in references:
+        path = Path(reference).expanduser().resolve()
+        if not path.exists():
+            raise AssetError(f"Reference image not found: {path}")
+        contents.append(
+            types.Part.from_bytes(data=path.read_bytes(), mime_type=_mime_for(path))
+        )
     response = client.models.generate_content(
         model=model,
-        contents=prompt,
+        contents=contents,
         config=types.GenerateContentConfig(**config_kwargs),
     )
     data = _inline_image(response)
@@ -81,6 +102,17 @@ def generate_image(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(data)
     return output
+
+
+#: Content sniffing, because image models answer in whatever container they like
+#: and a file named .png is often a JPEG.
+def _mime_for(path: Path) -> str:
+    head = path.read_bytes()[:12]
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
 
 
 def _inline_image(response: object) -> bytes | None:

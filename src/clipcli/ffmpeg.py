@@ -590,12 +590,14 @@ def concat_montage(
     post = list(_style_filters(render_style))
     if captions:
         post.append(f"subtitles=filename='{_escape_filter_path(captions)}'")
-    if post:
-        filters.append(f"[{current}]{','.join(post)}[vout]")
-        current = "vout"
-    elif len(segments) == 1:
-        filters.append(f"[{current}]null[vout]")
-        current = "vout"
+    # libass renders into yuva444p, and x264 will happily encode the result as
+    # High 4:4:4 Predictive — which no common player decodes in hardware. The
+    # file then stutters and smears in QuickTime, Safari and anything embedding
+    # it, which reads as "the export is full of compression artefacts". Land back
+    # on 8-bit 4:2:0 explicitly, always.
+    post.append("format=yuv420p")
+    filters.append(f"[{current}]{','.join(post)}[vout]")
+    current = "vout"
 
     command.extend(
         [
