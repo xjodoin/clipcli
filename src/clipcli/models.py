@@ -60,40 +60,104 @@ class ShotAnalysis(BaseModel):
     """Montage b-roll worthiness: 5 striking and well lit, 1 static filler."""
 
 
-class VideoAnalysis(BaseModel):
-    """A compact structured understanding of source footage: what it shows, shot by shot.
+class SpeechSegment(BaseModel):
+    """One stretch of speech heard in the source, attributed to a speaker."""
 
-    Produced once by `clipcli analyze` (local shot detection plus one multimodal
-    review of carrier frames) and cached, so planners can ground on a reliable
-    shot map instead of re-watching the video."""
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    speaker: str = ""
+    """A name when the video states or shows it (a lower third, an introduction), else S1, S2..."""
+    text: str = ""
+
+
+class Moment(BaseModel):
+    """A stretch the understanding pass flags as strong material for a cut."""
+
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    why: str = ""
+
+
+class VideoAnalysis(BaseModel):
+    """A compact structured understanding of source footage: what it shows and says.
+
+    Produced once by `clipcli analyze` — one multimodal pass that watches and
+    listens to the whole video, with its shot boundaries snapped to locally
+    detected cuts — and cached, so planners ground on it instead of re-watching
+    the video."""
 
     source: str | None = None
     duration: float = 0.0
+    model: str | None = None
+    """The model that produced this understanding; a different one invalidates the cache."""
+    method: Literal["video", "frames"] = "frames"
+    """video: one pass over the footage and its soundtrack. frames: carrier stills only (fallback)."""
     summary: str = ""
     topics: list[str] = Field(default_factory=list)
     language: str | None = None
     shots: list[ShotAnalysis] = Field(default_factory=list)
+    speech: list[SpeechSegment] = Field(default_factory=list)
+    moments: list[Moment] = Field(default_factory=list)
 
-    def as_prompt_block(self, max_chars: int = 12_000) -> str:
+    def as_prompt_block(self, max_chars: int = 40_000) -> str:
         lines = [
-            "Shot map from a prior analysis of the source video "
-            "(detected shot boundaries are reliable cut points):"
+            "Understanding of the source video from a prior pass that watched and listened to "
+            "all of it (shot boundaries are verified cut points; times are seconds):"
         ]
         if self.summary.strip():
             lines.append(f"Video summary: {self.summary.strip()}")
-        used = sum(len(line) + 1 for line in lines)
+        if self.duration:
+            lines.append(f"Duration: {self.duration:.1f}s")
+        budget = [max_chars - sum(len(line) + 1 for line in lines)]
+
+        def add(entry: str) -> bool:
+            if len(entry) + 1 > budget[0]:
+                return False
+            lines.append(entry)
+            budget[0] -= len(entry) + 1
+            return True
+
+        add("")
+        add("Shots:")
         for shot in self.shots:
             entry = (
-                f"- [{format_seconds(shot.start)} - {format_seconds(shot.end)}] "
+                f"- [{shot.start:.1f}s - {shot.end:.1f}s] "
                 f"(visual {shot.visual_score}/5) {shot.description.strip()}"
             )
             if shot.on_screen_text.strip():
                 entry += f' | on-screen text: "{shot.on_screen_text.strip()}"'
-            if used + len(entry) + 1 > max_chars:
+            if not add(entry):
                 break
-            lines.append(entry)
-            used += len(entry) + 1
+        if self.moments:
+            add("")
+            add("Strongest moments:")
+            for moment in self.moments:
+                if not add(f"- [{moment.start:.1f}s - {moment.end:.1f}s] {moment.why.strip()}"):
+                    break
+        if self.speech:
+            add("")
+            add("Speech (heard in the soundtrack):")
+            for segment in self.speech:
+                speaker = f" {segment.speaker}:" if segment.speaker else ""
+                if not add(f"- [{segment.start:.1f}s - {segment.end:.1f}s]{speaker} {segment.text.strip()}"):
+                    break
         return "\n".join(lines)
+
+    def as_transcript(self) -> "Transcript | None":
+        """The heard speech as a segment-level transcript (no word timings)."""
+        segments = [
+            TranscriptSegment(
+                text=segment.text.strip(),
+                start=segment.start,
+                end=segment.end,
+                speaker=segment.speaker or None,
+            )
+            for segment in self.speech
+            if segment.text.strip() and segment.end > segment.start
+        ]
+        if not segments:
+            return None
+        return Transcript(source=self.source, language=self.language, segments=segments)
 
 
 class Virality(BaseModel):

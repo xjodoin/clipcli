@@ -128,9 +128,9 @@ def test_style_ladder_sheds_direction_progressively() -> None:
     )
 
     assert len(ladder) == 3
-    assert ladder[0].startswith("Read as a calm executive narrator. Unhurried")
+    assert ladder[0].startswith("[Style: Read as a calm executive narrator. Unhurried")
     # Rung two keeps the tone and drops the pacing notes.
-    assert ladder[1] == "Read as a calm executive narrator: Care continues."
+    assert ladder[1] == "[Style: Read as a calm executive narrator.]\n\nCare continues."
     assert ladder[2] == "Care continues."
     assert all(rung.endswith("Care continues.") for rung in ladder)
 
@@ -147,7 +147,22 @@ def test_style_ladder_skips_a_condensed_rung_for_a_one_sentence_style() -> None:
 
     ladder = _style_ladder("Care continues.", "Warm and clinical")
 
-    assert ladder == ["Warm and clinical: Care continues.", "Care continues."]
+    assert ladder == ["[Style: Warm and clinical.]\n\nCare continues.", "Care continues."]
+
+
+def test_direction_leak_is_caught_by_length(monkeypatch, tmp_path: Path) -> None:
+    from clipcli import tts
+
+    text = "Robert is seventy-one years old. He lives independently at home, and receives home care."
+    prompt = tts._styled("Warm, calm, trustworthy narrator for a healthcare story. Measured pace, clear diction", text)
+    take = tmp_path / "vo.wav"
+    take.write_bytes(b"")
+    # Measured on Gemini 3.8 TTS: ~6s bare, ~8s styled cleanly, ~15s with the direction read aloud.
+    monkeypatch.setattr(tts.ffmpeg, "probe_duration", lambda path: 15.0)
+    assert tts._direction_leaked(take, text, prompt)
+    monkeypatch.setattr(tts.ffmpeg, "probe_duration", lambda path: 8.0)
+    assert not tts._direction_leaked(take, text, prompt)
+    assert not tts._direction_leaked(take, text, text)
 
 
 def test_rate_limit_detection() -> None:
@@ -265,3 +280,73 @@ def test_retime_to_pace_skips_very_short_lines(monkeypatch, tmp_path: Path) -> N
     )
 
     tts._retime_to_pace(tmp_path / "vo.wav", "TAKECARE Connect.", target_wpm=150)
+
+
+def test_gemini_tts_steps_down_the_ladder_when_a_take_is_too_slow(tmp_path, monkeypatch) -> None:
+    """A long direction makes Gemini read too slowly to retime; the bare line wins."""
+    import types as pytypes
+
+    from clipcli import tts
+
+    seen: list[str] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            seen.append(contents)
+            return contents  # handed to the fake _inline_audio below
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    fake_genai = pytypes.SimpleNamespace(Client=FakeClient)
+    google = pytypes.ModuleType("google")
+    google.genai = fake_genai
+    from google.genai import types as real_types  # the config classes are real
+
+    fake_genai.types = real_types
+    monkeypatch.setitem(__import__("sys").modules, "google", google)
+    monkeypatch.setitem(__import__("sys").modules, "google.genai", fake_genai)
+    monkeypatch.setattr(tts, "_inline_audio", lambda response: response.encode())
+    # Styled prompts come back slow (20s), the bare line at a usable pace (8s).
+    monkeypatch.setattr(tts, "_write_pcm_wav", lambda audio, out, **kw: out.write_bytes(audio))
+    line = "Robert takes his blood pressure every morning before breakfast at home."
+    monkeypatch.setattr(
+        tts.ffmpeg, "probe_duration", lambda path: 8.0 if path.read_bytes() == line.encode() else 20.0
+    )
+    monkeypatch.setattr(tts.time, "sleep", lambda seconds: None)
+
+    out = tmp_path / "vo.wav"
+    tts._gemini_tts(
+        line, out, voice="Charon", style="Warm narrator. Measured pace, clear diction.",
+        model="m", api_key="k", min_wpm=120,
+    )
+
+    assert seen[-1] == line  # ended on the bare rung
+    assert out.read_bytes() == line.encode()
+    assert not list(tmp_path.glob("*-fastest.wav"))
+
+
+def test_tts_audio_keeps_a_wav_response_as_it_came(tmp_path: Path) -> None:
+    """Gemini 3.8 TTS returns a whole WAV; wrapping it again made a click per take."""
+    import io
+    import wave
+
+    from clipcli.tts import _write_tts_audio
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b"\x00\x00" * 2400)
+    data = buffer.getvalue() + b"C2PA provenance chunk"
+
+    out = tmp_path / "wav.wav"
+    _write_tts_audio((data, "audio/wav"), out)
+    assert out.read_bytes() == data
+
+    raw = tmp_path / "raw.wav"
+    _write_tts_audio((b"\x00\x00" * 4800, "audio/l16; rate=48000; channels=1"), raw)
+    with wave.open(str(raw)) as wav:
+        assert wav.getframerate() == 48000 and wav.getnframes() == 4800

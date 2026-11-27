@@ -162,11 +162,15 @@ class ReviewSession:
         audio: bytes = b"",
         frame_data_uri: str = "",
         text: str = "",
+        author: str = "reviewer",
+        severity: str | None = None,
     ) -> dict[str, Any]:
         """File one note. `audio` is transcribed; `text` is taken as written —
         a mic is the fast path, not the only one."""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         slug = f"{stamp}-{_timecode(at).replace(':', 'm')}s"
+        if author != "reviewer":
+            slug = f"{author}-{slug}-{int(round(at * 100))}"
         audio_path = None
         if audio:
             audio_path = self.out_dir / "audio" / f"{slug}.webm"
@@ -195,6 +199,8 @@ class ReviewSession:
             "frame_url": f"/frames/{frame_path.name}" if frame_path else None,
             "audio": str(audio_path.relative_to(self.out_dir)) if audio_path else None,
             "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "author": author,
+            "severity": severity,
         }
         with self.lock:
             self.notes.append(note)
@@ -220,6 +226,22 @@ class ReviewSession:
                 self.write()
                 return True
         return False
+
+    def remove_notes_by(self, author: str) -> int:
+        """Drop every note one author filed — how a machine pass replaces its own
+        earlier findings without touching anything a person said."""
+        with self.lock:
+            keep, drop = [], []
+            for note in self.notes:
+                (drop if note.get("author", "reviewer") == author else keep).append(note)
+            for note in drop:
+                for key in ("frame", "audio"):
+                    if note.get(key):
+                        (self.out_dir / note[key]).unlink(missing_ok=True)
+            self.notes = keep
+            if drop:
+                self.write()
+            return len(drop)
 
     def _load_existing(self) -> list[dict[str, Any]]:
         existing = self.out_dir / "feedback.json"
@@ -287,7 +309,8 @@ class ReviewSession:
             lines.append("")
             for note in notes:
                 text = note["text"] or "_(not transcribed — see the audio file)_"
-                lines.append(f"- **{note['timecode']}** — {text}")
+                by = "" if note.get("author", "reviewer") == "reviewer" else f" _({note['author']})_"
+                lines.append(f"- **{note['timecode']}**{by} — {text}")
                 if note.get("frame"):
                     lines.append(f"  ![frame]({note['frame']})")
             lines.append("")

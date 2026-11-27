@@ -341,3 +341,74 @@ def test_an_unreadable_feedback_file_is_kept_not_overwritten(tmp_path: Path) -> 
 
     assert session.notes == []
     assert (session_dir / "feedback.damaged.json").exists()
+
+
+def test_critique_notes_replace_only_their_own(tmp_path) -> None:
+    from clipcli.review import ReviewSession
+
+    video = tmp_path / "promo.mp4"
+    video.write_bytes(b"not really a video")
+    session = ReviewSession(video)
+    session.add_note(at=3.0, text="The logo is too small.")
+    session.add_note(at=5.0, text="[fix · narration] Garbled word.", author="critique", severity="fix")
+
+    assert session.remove_notes_by("critique") == 1
+    assert [note["text"] for note in session.notes] == ["The logo is too small."]
+    session.add_note(at=7.0, text="[blocker · terms] Forbidden term heard.", author="critique", severity="blocker")
+    assert "_(critique)_" in session.as_markdown()
+
+
+def test_parse_critique_filters_and_orders() -> None:
+    import json
+
+    from clipcli.critique import parse_critique_json
+
+    payload = {
+        "summary": "Nearly ready.",
+        "issues": [
+            {"at": 12.0, "severity": "polish", "category": "visual", "problem": "Slow push.", "fix": "Shorten."},
+            {"at": 40.0, "severity": "blocker", "category": "terms", "problem": "Says AlayaCare.", "fix": "Re-record."},
+            {"at": 999.0, "severity": "fix", "category": "audio", "problem": "Past the end.", "fix": "-"},
+            {"at": 5.0, "severity": "weird", "category": "nope", "problem": "Coerced.", "fix": "x"},
+        ],
+    }
+
+    summary, issues = parse_critique_json(json.dumps(payload), duration=60.0, min_severity="fix")
+
+    assert summary == "Nearly ready."
+    assert [(i["at"], i["severity"], i["category"]) for i in issues] == [(40.0, "blocker", "terms"), (5.0, "fix", "visual")]
+
+
+def test_critique_drops_on_screen_findings_the_frames_do_not_show(tmp_path, monkeypatch) -> None:
+    import json
+    import types as pytypes
+
+    from clipcli import critique
+
+    asked: list[str] = []
+
+    class Models:
+        def generate_content(self, *, model, contents, config):
+            prompt = contents[-1]
+            asked.append(prompt)
+            confirmed = "172 / 96" not in prompt
+            return pytypes.SimpleNamespace(text=json.dumps({"confirmed": confirmed, "reason": "checked"}))
+
+    client = pytypes.SimpleNamespace(models=Models())
+
+    def fake_frame(video, output, at, **kw):
+        output.write_bytes(b"png")
+        return output
+
+    monkeypatch.setattr(critique.ffmpeg, "extract_frame", fake_frame)
+    issues = [
+        {"at": 77.0, "severity": "fix", "category": "text", "problem": "Row shows 172 / 96.", "fix": "-"},
+        {"at": 90.0, "severity": "fix", "category": "visual", "problem": "Chart has no axis labels.", "fix": "-"},
+        {"at": 95.0, "severity": "fix", "category": "audio", "problem": "Music masks the voice.", "fix": "-"},
+    ]
+
+    kept, dropped = critique._verify_on_frames(client, tmp_path / "v.mp4", issues, tmp_path, model="m", duration=120.0)
+
+    assert [i["at"] for i in kept] == [90.0, 95.0]
+    assert [i["at"] for i in dropped] == [77.0]
+    assert len(asked) == 2  # audio findings are not frame-checked

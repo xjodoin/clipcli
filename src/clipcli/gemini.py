@@ -20,7 +20,11 @@ from .models import (
 )
 
 
-DEFAULT_GEMINI_MODEL = "gemini-3.7-flash"
+#: Planning runs on Gemini 4 Neon: its timestamps stay inside the footage (3.8
+#: Flash placed cuts past the end of a 6-minute video) and it segments speech
+#: finely, which is what choosing cut ranges needs. Video understanding itself
+#: runs on analyze.DEFAULT_UNDERSTANDING_MODEL.
+DEFAULT_GEMINI_MODEL = "gemini-4-neon"
 
 
 SYSTEM_PROMPT = """You are a state-of-the-art short-form video producer.
@@ -45,11 +49,11 @@ The JSON schema is:
       "caption": "social caption",
       "hashtags": ["#tag"],
       "virality": {
-        "hook_score": 0,
-        "engagement_score": 0,
-        "value_score": 0,
-        "shareability_score": 0,
-        "total_score": 0,
+        "hook_score": "integer 0-25",
+        "engagement_score": "integer 0-25",
+        "value_score": "integer 0-25",
+        "shareability_score": "integer 0-25",
+        "total_score": "integer 0-100, the sum of the four scores",
         "hook_type": "question|statement|statistic|story|contrast|none",
         "reasoning": "brief grounded rationale"
       },
@@ -65,6 +69,68 @@ The JSON schema is:
   ]
 }
 """
+
+
+_SCORE = {"type": "integer", "minimum": 0, "maximum": 25}
+
+#: Enforced on the response, so the shape (and the score scales) can't drift
+#: from model to model.
+CLIP_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "topics": {"type": "array", "items": {"type": "string"}},
+        "clips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "start": {"type": "number"},
+                    "end": {"type": "number"},
+                    "summary": {"type": "string"},
+                    "hook": {"type": "string"},
+                    "caption": {"type": "string"},
+                    "hashtags": {"type": "array", "items": {"type": "string"}},
+                    "virality": {
+                        "type": "object",
+                        "properties": {
+                            "hook_score": _SCORE,
+                            "engagement_score": _SCORE,
+                            "value_score": _SCORE,
+                            "shareability_score": _SCORE,
+                            "total_score": {"type": "integer", "minimum": 0, "maximum": 100},
+                            "hook_type": {
+                                "type": "string",
+                                "enum": ["question", "statement", "statistic", "story", "contrast", "none"],
+                            },
+                            "reasoning": {"type": "string"},
+                        },
+                        "required": [
+                            "hook_score", "engagement_score", "value_score",
+                            "shareability_score", "total_score", "hook_type", "reasoning",
+                        ],
+                    },
+                    "broll": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "at": {"type": "number"},
+                                "duration": {"type": "number"},
+                                "prompt": {"type": "string"},
+                                "negative_prompt": {"type": "string"},
+                            },
+                            "required": ["at", "duration", "prompt"],
+                        },
+                    },
+                },
+                "required": ["title", "start", "end", "summary", "hook", "caption", "virality"],
+            },
+        },
+    },
+    "required": ["summary", "topics", "clips"],
+}
 
 
 PROMO_SYSTEM_PROMPT = """You are a senior commercial editor and copywriter for product launch videos.
@@ -120,6 +186,8 @@ def plan_clips_with_gemini(
     max_seconds: int,
     model: str = DEFAULT_GEMINI_MODEL,
     api_key: str | None = None,
+    analysis: Any | None = None,
+    video: Path | None = None,
 ) -> ClipPlanResult:
     try:
         from google import genai
@@ -132,22 +200,46 @@ def plan_clips_with_gemini(
         raise RuntimeError("Set GEMINI_API_KEY or GOOGLE_API_KEY to use Gemini planning.")
 
     client = genai.Client(api_key=api_key)
-    prompt = _build_prompt(transcript, clips=clips, min_seconds=min_seconds, max_seconds=max_seconds)
+    prompt = _build_prompt(
+        transcript,
+        clips=clips,
+        min_seconds=min_seconds,
+        max_seconds=max_seconds,
+        analysis=analysis,
+        with_video=video is not None,
+    )
     config_kwargs: dict[str, Any] = {
         "system_instruction": SYSTEM_PROMPT,
         "response_mime_type": "application/json",
+        "response_json_schema": CLIP_PLAN_SCHEMA,
         "temperature": 0.4,
     }
     try:
-        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+        # With footage or an understanding to reason over, choosing ranges is a
+        # visual judgement too, not just reading.
+        level = "medium" if (analysis is not None or video is not None) else "low"
+        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
     except TypeError:
         pass
 
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(**config_kwargs),
-    )
+    contents: list[Any] = []
+    uploaded = None
+    if video is not None:
+        uploaded = _upload_video(client, video)
+        contents.append(uploaded)
+    contents.append(prompt)
+    try:
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+    finally:
+        if uploaded is not None and getattr(uploaded, "name", None):
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
     text = getattr(response, "text", "") or ""
     return parse_plan_json(text, min_seconds=min_seconds, max_seconds=max_seconds)
 
@@ -303,9 +395,10 @@ def _build_promo_prompt(
                 "",
                 analysis.as_prompt_block(),
                 (
-                    "Use the shot map to choose scene ranges: prefer shots with a high "
-                    "visual score, align scene starts with the mapped shot boundaries, "
-                    "and never plan a scene across footage the map describes as filler."
+                    "Use this understanding to choose scene ranges: prefer shots with a high "
+                    "visual score and the flagged strongest moments, align scene starts with "
+                    "the mapped shot boundaries, never plan a scene across footage the map "
+                    "describes as filler, and ground the voiceover in the speech heard."
                 ),
             ]
         )
@@ -383,21 +476,46 @@ def _build_prompt(
     clips: int,
     min_seconds: int,
     max_seconds: int,
+    analysis: Any | None = None,
+    with_video: bool = False,
 ) -> str:
-    return f"""Select the best {clips} clips from this transcript.
-
-Constraints:
-- Each clip must be {min_seconds}-{max_seconds} seconds.
-- Times must refer to the original source video.
-- Use only transcript evidence.
-- Include 1-3 SeedDance b-roll prompts per clip only when visuals would materially improve the edit.
-- Return the highest-value clips first.
-- Return at least one clip when the transcript contains speech. Do not return an empty clips list just because the content is formal, technical, French, or not obviously viral.
-- If the transcript is not in English, keep clip timing grounded in the original transcript and write metadata in concise English.
-
-Transcript:
-{transcript.as_prompt_lines()}
-"""
+    lines = [
+        f"Select the best {clips} clips from this video.",
+        "",
+        "Constraints:",
+        f"- Each clip must be {min_seconds}-{max_seconds} seconds.",
+        "- Times must refer to the original source video.",
+        "- Ground every clip in what is actually said; never invent spoken content.",
+        "- Include 1-3 SeedDance b-roll prompts per clip only when visuals would materially improve the edit.",
+        "- Return the highest-value clips first.",
+        "- Return at least one clip when the video contains speech. Do not return an empty clips list just because the content is formal, technical, French, or not obviously viral.",
+        "- If the speech is not in English, keep clip timing grounded in the original and write metadata in concise English.",
+    ]
+    if with_video:
+        lines.append(
+            "- Watch the attached video: prefer ranges whose picture holds up too (a clear "
+            "speaker, a demo, a reaction), and start where the speaker starts a thought."
+        )
+    if analysis is not None:
+        lines.extend(
+            [
+                "",
+                analysis.as_prompt_block(),
+                (
+                    "Use this understanding to choose ranges: favour the strongest moments, "
+                    "start and end clips on sentence boundaries from the speech, and avoid "
+                    "ranges the shot map describes as filler. Speaker names come from the video."
+                ),
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "Transcript (word-timed; the clip times you return are cut against it):",
+            transcript.as_prompt_lines(),
+        ]
+    )
+    return "\n".join(lines) + "\n"
 
 
 def _json_payload(text: str) -> str:
@@ -410,6 +528,38 @@ def _json_payload(text: str) -> str:
     return text[start:].strip()
 
 
+_SUB_SCORES = ("hook_score", "engagement_score", "value_score", "shareability_score")
+
+
+def _rescale_virality(virality: dict[str, Any]) -> dict[str, Any]:
+    """Bring scores a model gave on another scale (e.g. each out of 100) back to 0-25."""
+    scores: dict[str, float] = {}
+    for key in _SUB_SCORES:
+        try:
+            scores[key] = float(virality[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    if scores and max(scores.values()) > 25:
+        factor = 25.0 / (100.0 if max(scores.values()) <= 100 else max(scores.values()))
+        for key, value in scores.items():
+            virality[key] = int(round(value * factor))
+    for key in _SUB_SCORES:
+        if key in virality:
+            try:
+                virality[key] = min(25, max(0, int(virality[key])))
+            except (TypeError, ValueError):
+                virality.pop(key)
+    present = [virality[key] for key in _SUB_SCORES if key in virality]
+    if len(present) == len(_SUB_SCORES):
+        virality["total_score"] = sum(present)
+    elif "total_score" in virality:
+        try:
+            virality["total_score"] = min(100, max(0, int(virality["total_score"])))
+        except (TypeError, ValueError):
+            virality.pop("total_score")
+    return virality
+
+
 def _normalize_clip(item: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(item)
     for key in ("start", "start_time"):
@@ -420,9 +570,10 @@ def _normalize_clip(item: dict[str, Any]) -> dict[str, Any]:
         if key in item:
             normalized["end"] = parse_timestamp(item[key])
             break
-    virality = normalized.get("virality") or {}
+    virality = dict(normalized.get("virality") or {})
     if "virality_reasoning" in virality and "reasoning" not in virality:
         virality["reasoning"] = virality["virality_reasoning"]
+    virality = _rescale_virality(virality)
     normalized["virality"] = Virality.model_validate(virality).model_dump()
     normalized["broll"] = [
         BrollPrompt(

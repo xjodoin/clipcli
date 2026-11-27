@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
+from .analyze import DEFAULT_UNDERSTANDING_MODEL
 from .assets import DEFAULT_IMAGE_MODEL, generate_image
 from .gemini import DEFAULT_GEMINI_MODEL, parse_plan_json, plan_clips_with_gemini
 from .capture import capture_shots
@@ -88,6 +89,8 @@ def generate_clips(
     sound_intensity: Annotated[SoundIntensity, typer.Option("--sound-intensity", help="Background sound level: low, medium, or high.")] = "low",
     no_captions: Annotated[bool, typer.Option("--no-captions", help="Disable burned-in ASS captions.")] = False,
     no_render: Annotated[bool, typer.Option("--no-render", help="Write transcript/plan only.")] = False,
+    analyze_source: Annotated[bool | None, typer.Option("--analyze/--no-analyze", help="Understand the source first (one Gemini 4 pass over picture and sound, cached) and ground clip planning on it. Default: on with --planner gemini, off with gemma.")] = None,
+    understanding_model: Annotated[str, typer.Option("--understanding-model", help="Gemini model that watches and listens to the source.")] = DEFAULT_UNDERSTANDING_MODEL,
 ) -> None:
     """Run the full generate pipeline."""
     result = generate(
@@ -121,6 +124,8 @@ def generate_clips(
             sound_intensity=sound_intensity,
             render=not no_render,
             captions=not no_captions,
+            analyze=analyze_source,
+            understanding_model=understanding_model,
         )
     )
     _print_result(result.transcript, result.plan, result.clips, result.broll, result.sounds)
@@ -143,7 +148,8 @@ def promo(
     gemini_model: Annotated[str, typer.Option("--gemini-model", help="Gemini model for promo planning.")] = DEFAULT_GEMINI_MODEL,
     gemma_model: Annotated[str, typer.Option("--gemma-model", help="Local MLX model for --planner gemma.")] = DEFAULT_GEMMA_MODEL,
     no_video_planning: Annotated[bool, typer.Option("--no-video-planning", help="Plan from the transcript only; skip the video proxy upload.")] = False,
-    analyze_source: Annotated[bool, typer.Option("--analyze", help="Build (and cache) a shot map of the source first — shot boundaries, per-shot descriptions, visual scores — and ground planning on it.")] = False,
+    analyze_source: Annotated[bool | None, typer.Option("--analyze/--no-analyze", help="Understand the source first (one Gemini 4 pass over picture and sound, cached: shots, attributed speech, strongest moments) and ground planning on it. Default: on with --planner gemini, off with gemma.")] = None,
+    understanding_model: Annotated[str, typer.Option("--understanding-model", help="Gemini model that watches and listens to the source.")] = DEFAULT_UNDERSTANDING_MODEL,
     vo_provider: Annotated[VoiceoverProvider, typer.Option("--vo-provider", help="Voiceover provider: chatterbox (local Hugging Face), gemini, or say (macOS).")] = "gemini",
     vo_voice: Annotated[str | None, typer.Option("--vo-voice", help="Voice name (gemini/say); for chatterbox: a reference audio file to clone, or source:START[-END] to clone a speaker from the input video.")] = None,
     vo_exaggeration: Annotated[float, typer.Option("--vo-exaggeration", min=0.0, max=2.0, help="Chatterbox emotion intensity: 0.3 calm, 0.5 neutral, 0.7+ energetic.")] = 0.5,
@@ -180,6 +186,7 @@ def promo(
             document_path=doc,
             video_planning=not no_video_planning,
             analyze=analyze_source,
+            understanding_model=understanding_model,
             vo_provider=vo_provider,
             vo_voice=vo_voice,
             vo_exaggeration=vo_exaggeration,
@@ -280,20 +287,23 @@ def storyboard(
 @app.command("analyze")
 def analyze(
     video: Annotated[Path, typer.Argument(help="Video to analyze.")],
-    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory (analysis.json plus the carrier frames).")] = Path("outputs/analysis"),
-    frames: Annotated[int, typer.Option("--frames", min=4, max=128, help="Carrier-frame budget uploaded for review; redundant frames are evicted first.")] = 32,
-    transcript: Annotated[Path | None, typer.Option("--transcript", help="Transcript JSON to ground the shot descriptions.")] = None,
-    model: Annotated[str, typer.Option("--model", help="Gemini model for the review pass.")] = DEFAULT_GEMINI_MODEL,
+    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory (analysis.json, the proxy, and the raw model output).")] = Path("outputs/analysis"),
+    method: Annotated[str, typer.Option("--method", help="video: one pass over picture and sound (default). frames: carrier stills only, no soundtrack.")] = "video",
+    frames: Annotated[int, typer.Option("--frames", min=4, max=128, help="Carrier-frame budget for --method frames (and the fallback).")] = 32,
+    transcript: Annotated[Path | None, typer.Option("--transcript", help="Transcript JSON to help spell names and terms.")] = None,
+    model: Annotated[str, typer.Option("--model", help="Gemini model that watches and listens to the video.")] = DEFAULT_UNDERSTANDING_MODEL,
     force: Annotated[bool, typer.Option("--force", help="Re-analyze even when a cached analysis.json exists.")] = False,
 ) -> None:
-    """Understand the footage: shot boundaries, per-shot descriptions, visual scores.
+    """Understand the footage: shots, attributed speech, and the strongest moments.
 
-    Local shot detection picks one representative "carrier" frame per stretch of
-    footage (VideoScan-style: over budget, the frame most similar to a retained
-    neighbour is evicted first), and one Gemini pass over the survivors returns
-    a factual shot map. Cached as analysis.json; `promo --analyze` builds the
-    same map into its work dir and grounds its planning on it.
+    Gemini 4 watches and listens to a small proxy of the whole video in one
+    pass. Shot boundaries within a second of a locally detected hard cut are
+    snapped onto it, and nothing is kept past the end of the video. Cached as
+    analysis.json; `promo` and `generate` build the same understanding into
+    their work dir and ground planning on it.
     """
+    if method not in ("video", "frames"):
+        raise typer.BadParameter("--method must be video or frames")
     from .analyze import analyze_video
 
     source = video.expanduser().resolve()
@@ -301,7 +311,8 @@ def analyze(
         raise typer.BadParameter(f"Video not found: {source}")
     loaded = load_transcript(transcript) if transcript else None
     result = analyze_video(
-        source, output_dir, transcript=loaded, model=model, budget=frames, force=force
+        source, output_dir, transcript=loaded, model=model, budget=frames, force=force,
+        method=method,
     )
     if result.summary:
         console.print(result.summary)
@@ -317,7 +328,17 @@ def analyze(
             description += f' [dim]("{shot.on_screen_text}")[/dim]'
         table.add_row(f"{shot.start:.1f}-{shot.end:.1f}s", f"{shot.visual_score}/5", description)
     console.print(table)
-    console.print(f"Wrote {output_dir / 'analysis.json'}")
+    if result.moments:
+        moments = Table(title="Strongest moments")
+        moments.add_column("Range")
+        moments.add_column("Why")
+        for moment in result.moments:
+            moments.add_row(f"{moment.start:.1f}-{moment.end:.1f}s", moment.why)
+        console.print(moments)
+    if result.speech:
+        speakers = sorted({segment.speaker for segment in result.speech if segment.speaker})
+        console.print(f"[dim]Speech: {len(result.speech)} segments; speakers: {', '.join(speakers) or 'unlabelled'}[/dim]")
+    console.print(f"Wrote {output_dir / 'analysis.json'} ({result.method}, {result.model})")
 
 
 @app.command("still")
@@ -422,6 +443,89 @@ def motion_scene(
     console.print(f"Wrote {clip} ({seconds:.1f}s)")
 
 
+@app.command("critique")
+def critique(
+    video: Annotated[Path, typer.Argument(help="A finished cut, ideally with its promo-timing.json beside it.")],
+    out_dir: Annotated[Path | None, typer.Option("--out", "-o", help="Feedback folder (default: feedback/ beside the video, shared with `clipcli review`).")] = None,
+    forbid: Annotated[list[str], typer.Option("--forbid", help="A term that must not be heard or shown; repeatable.")] = [],
+    brief: Annotated[Path | None, typer.Option("--brief", help="Text file of client notes for this cut, checked against the film.")] = None,
+    model: Annotated[str, typer.Option("--model", help="Gemini model that watches and listens to the cut.")] = DEFAULT_UNDERSTANDING_MODEL,
+    min_severity: Annotated[str, typer.Option("--min-severity", help="Lowest severity to file: blocker, fix, or polish.")] = "polish",
+) -> None:
+    """Have Gemini 4 watch and listen to a cut and file what is wrong, scene by scene.
+
+    The intended narration comes from the timing manifest every render writes,
+    so a finding names the scene and the source file that made it, exactly like
+    a spoken note from `clipcli review`, and lands in the same feedback folder.
+    Re-running replaces the critique's earlier notes and never touches a person's.
+    Exits non-zero when a blocker is filed.
+    """
+    from .critique import CritiqueError, critique_video
+
+    try:
+        summary, notes, session = critique_video(
+            video,
+            out_dir=out_dir,
+            forbidden=forbid,
+            brief=brief.read_text(encoding="utf-8") if brief else None,
+            model=model,
+            min_severity=min_severity,
+        )
+    except CritiqueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    if summary:
+        console.print(summary)
+    table = Table(title=f"Findings ({len(notes)})")
+    table.add_column("At")
+    table.add_column("Scene")
+    table.add_column("Finding")
+    for note in notes:
+        scene = note.get("scene") or {}
+        where = f"{scene.get('index', '?')} {Path(str(scene.get('asset', ''))).name}" if scene else "—"
+        table.add_row(note["timecode"], where, note["text"])
+    console.print(table)
+    console.print(f"Wrote {session.out_dir / 'feedback.md'}")
+    if any(note.get("severity") == "blocker" for note in notes):
+        raise typer.Exit(2)
+
+
+@app.command("motion-check")
+def motion_check(
+    fragments: Annotated[list[Path], typer.Argument(help="Scene fragments to check, e.g. motion/scenes/*.html.")],
+    output_dir: Annotated[Path, typer.Option("--out", "-o", help="Where the final-frame PNGs go.")] = Path("outputs/motion-check"),
+    css: Annotated[list[Path], typer.Option("--css", help="Project stylesheet layered over the motion kit; repeatable.")] = [],
+    sheet: Annotated[Path | None, typer.Option("--sheet", help="Contact sheet path (default: <out>/sheet.png).")] = None,
+) -> None:
+    """Lay out every scene's final frame in seconds, and flag layout faults.
+
+    No video is recorded: each scene is played to its end at once, screenshotted,
+    and probed for content off the frame, blocks squeezed below their declared
+    width, text cut off by its container, and content under the caption band.
+    Exits non-zero when anything is flagged, so it can gate a build.
+    """
+    from .motion import check_scenes
+
+    fragments = [path for path in fragments if not path.name.startswith(".")]
+    try:
+        results = check_scenes(fragments, output_dir, css=css, sheet=sheet or output_dir / "sheet.png")
+    except MotionUnavailable as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    total = 0
+    for result in results:
+        name = Path(result["scene"]).name
+        if not result["faults"]:
+            console.print(f"[green]ok[/green]  {name}")
+            continue
+        for fault in result["faults"]:
+            total += 1
+            console.print(f"[red]{fault['kind']}[/red]  {name}: {fault['element']} ({fault['detail']})")
+    console.print(f"Sheet: {sheet or output_dir / 'sheet.png'}")
+    if total:
+        raise typer.Exit(1)
+
+
 @app.command()
 def plan(
     transcript: Annotated[Path, typer.Argument(help="Transcript JSON from WhisperX or clipcli.")],
@@ -433,9 +537,13 @@ def plan(
     gemini_model: Annotated[str, typer.Option("--gemini-model")] = DEFAULT_GEMINI_MODEL,
     gemma_model: Annotated[str, typer.Option("--gemma-model")] = DEFAULT_GEMMA_MODEL,
     source: Annotated[Path | None, typer.Option("--source", help="Source video/audio for gemma audio grounding.")] = None,
+    analysis: Annotated[Path | None, typer.Option("--analysis", help="analysis.json from `clipcli analyze`, to ground Gemini planning on the footage.")] = None,
 ) -> None:
     """Ask Gemini (cloud) or Gemma 4 (local MLX) to select and score clips from a transcript."""
+    from .models import VideoAnalysis
+
     transcript_obj = load_transcript(transcript)
+    analysis_obj = VideoAnalysis.model_validate_json(analysis.read_text()) if analysis else None
     if planner == "gemma":
         result = plan_clips_with_gemma(
             transcript_obj,
@@ -452,6 +560,7 @@ def plan(
             min_seconds=min_seconds,
             max_seconds=max_seconds,
             model=gemini_model,
+            analysis=analysis_obj,
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(result.model_dump_json(indent=2))

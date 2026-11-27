@@ -110,3 +110,26 @@ def test_newest_audio_wins(tmp_path: Path) -> None:
     (tmp_path / "notes.txt").write_text("ignored")
 
     assert acestep._newest_audio(tmp_path) == new
+
+
+def test_the_cli_is_given_absolute_paths(tmp_path: Path, monkeypatch) -> None:
+    """ACE-Step runs with `cwd` set to its own checkout, so a relative work
+    directory — what a film's build script passes — resolved against the wrong
+    root and the CLI died on "Config file not found"."""
+    home = _home(tmp_path)
+    seen: dict = {}
+
+    def fake_run(python, home_dir, config):
+        seen["config"] = Path(config)
+        seen["save_dir"] = Path(config).read_text()
+        (Path(config).parent / "song.wav").write_bytes(b"RIFF")
+
+    monkeypatch.setattr(acestep, "_run", fake_run)
+    monkeypatch.setattr(acestep, "_fit_to_edit", lambda raw, out, duration: out)
+    monkeypatch.chdir(tmp_path)
+
+    asset = acestep.generate_music_acestep("q", Path("out/work/music"), duration=60.0, home=home)
+
+    assert seen["config"].is_absolute()
+    assert f'save_dir = "{tmp_path}' in seen["save_dir"]
+    assert asset.metadata_path.is_absolute()

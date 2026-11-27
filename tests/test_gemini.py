@@ -111,3 +111,28 @@ def test_parse_plan_json_accepts_list_payload() -> None:
 
     assert result.clips[0].title == "List Clip"
     assert result.clips[0].start == 1
+
+
+def test_parse_plan_rescales_scores_given_out_of_100() -> None:
+    from clipcli.gemini import parse_plan_json
+
+    payload = {
+        "summary": "A launch.",
+        "clips": [
+            {
+                "title": "mission",
+                "start": 13.4,
+                "end": 44.0,
+                "virality": {
+                    "hook_score": 82, "engagement_score": 76, "value_score": 90,
+                    "shareability_score": 70, "total_score": 318,
+                },
+            }
+        ]
+    }
+
+    result = parse_plan_json(json.dumps(payload))
+
+    virality = result.clips[0].virality
+    assert (virality.hook_score, virality.value_score) == (20, 22)
+    assert virality.total_score == 20 + 19 + 22 + 18

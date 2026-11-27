@@ -152,3 +152,57 @@ def test_a_kit_change_invalidates_every_built_scene(tmp_path: Path, monkeypatch)
     os.utime(kit / "kit.js", (older, older))
     motion.render_scene_cached(fragment, rendered, seconds=4.0)
     assert calls == []
+
+
+def _chromium_available() -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            playwright.chromium.launch(channel="chromium").close()
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _chromium_available(), reason="Playwright Chromium not installed")
+def test_check_scenes_flags_layout_faults(tmp_path: Path) -> None:
+    from clipcli.motion import check_scenes
+
+    good = tmp_path / "good.html"
+    good.write_text('<div class="stage center"><h1 data-anim="up" data-at="3">Fine</h1></div>')
+    bad = tmp_path / "bad.html"
+    bad.write_text(
+        '<div class="stage"><div style="display:flex">'
+        '<div class="card" style="width:1200px">A</div><div class="card" style="width:1200px">B</div>'
+        '</div><div class="card" style="position:absolute;left:1800px;top:100px;width:400px">off</div></div>'
+    )
+
+    results = check_scenes([good, bad], tmp_path / "out", sheet=tmp_path / "sheet.png")
+
+    assert results[0]["faults"] == []
+    kinds = {fault["kind"] for fault in results[1]["faults"]}
+    assert {"squeezed", "off-frame"} <= kinds
+    assert (tmp_path / "out" / "good.png").exists()
+    assert (tmp_path / "sheet.png").exists()
+    # The temporary document beside the fragment is cleaned up.
+    assert not list(tmp_path.glob(".clipcli-check-*"))
+
+
+@pytest.mark.skipif(not _chromium_available(), reason="Playwright Chromium not installed")
+def test_check_scenes_ignores_footage_cropped_by_its_frame(tmp_path: Path) -> None:
+    from clipcli.motion import check_scenes
+
+    shot = tmp_path / "shot.png"
+    import subprocess
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=400x900",
+                    "-frames:v", "1", str(shot)], check=True)
+    framed = tmp_path / "framed.html"
+    framed.write_text(
+        '<div class="stage center"><div style="position:absolute;right:40px;top:60px;width:400px;'
+        'height:900px;overflow:hidden"><img src="shot.png" style="width:100%;transform:scale(1.4)"></div></div>'
+    )
+
+    results = check_scenes([framed], tmp_path / "out")
+
+    assert results[0]["faults"] == []

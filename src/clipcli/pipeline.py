@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,10 @@ class GenerateOptions:
     sound_intensity: SoundIntensity = "low"
     render: bool = True
     captions: bool = True
+    analyze: bool | None = None
+    """Understand the source (one Gemini 4 pass over picture and sound, cached) and ground
+    clip planning on it. None: on with the Gemini planner, off with local Gemma."""
+    understanding_model: str | None = None
 
 
 @dataclass
@@ -258,6 +263,7 @@ def _load_or_plan(options: GenerateOptions, transcript: Transcript) -> ClipPlanR
             min_seconds=options.min_seconds,
             max_seconds=options.max_seconds,
             model=options.gemini_model,
+            analysis=_understand(options, transcript),
         )
     if plan.clips:
         return plan
@@ -269,6 +275,25 @@ def _load_or_plan(options: GenerateOptions, transcript: Transcript) -> ClipPlanR
         summary=plan.summary,
         topics=plan.topics,
     )
+
+
+def _understand(options: GenerateOptions, transcript: Transcript):
+    """The cached whole-video understanding, or None; losing it only loses grounding."""
+    enabled = options.analyze if options.analyze is not None else options.planner == "gemini"
+    if not enabled:
+        return None
+    try:
+        from .analyze import analyze_video
+
+        return analyze_video(
+            options.source.expanduser().resolve(),
+            options.output_dir / "work",
+            transcript=transcript,
+            model=options.understanding_model,
+        )
+    except Exception as exc:
+        print(f"[generate] Video analysis failed ({exc}); planning from the transcript only.", file=sys.stderr)
+        return None
 
 
 def _generate_broll(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import wave
@@ -10,7 +11,7 @@ from typing import Literal
 
 from . import ffmpeg
 
-DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_VOICE = "Charon"
 
 # Roughly 145 words per minute — the pace an unhurried corporate narrator keeps.
@@ -65,7 +66,7 @@ def synthesize_voiceover_lines(
         # Reuse a previously synthesized take when the line is unchanged, so
         # re-renders (e.g. swapping a scene asset) don't re-bill every TTS call.
         cache_key = output.with_suffix(".txt")
-        signature = f"{provider}|{voice}|{style}|{language}|{model}|{exaggeration}|{pace_wpm}|{cleaned}"
+        signature = f"{provider}|{voice}|{style}|{language}|{model}|{exaggeration}|{pace_wpm}|ladder3-wav|{cleaned}"
         if output.exists() and cache_key.exists() and cache_key.read_text() == signature:
             results.append(VoiceoverLine(text=cleaned, path=output, duration=ffmpeg.probe_duration(output)))
             continue
@@ -79,7 +80,16 @@ def synthesize_voiceover_lines(
                 exaggeration=exaggeration,
             )
         elif provider == "gemini":
-            _gemini_tts(cleaned, output, voice=voice or DEFAULT_TTS_VOICE, style=style, model=model, api_key=api_key)
+            _gemini_tts(
+                cleaned,
+                output,
+                voice=voice or DEFAULT_TTS_VOICE,
+                style=style,
+                model=model,
+                api_key=api_key,
+                # Slower than this, the capped retime can't bring the read to pace.
+                min_wpm=pace_wpm / MAX_PACE_TEMPO * 0.95 if pace_wpm else None,
+            )
         elif provider == "say":
             _say_tts(cleaned, output, voice=voice)
         else:
@@ -182,7 +192,16 @@ def _gemini_tts(
     model: str,
     api_key: str | None,
     attempts: int = 5,
+    min_wpm: float | None = None,
 ) -> Path:
+    """One Gemini take of one line.
+
+    `min_wpm` is the slowest read that pace retiming can still rescue. Gemini 3.x
+    TTS slows right down under a long prose direction (a 36-word line went from
+    170 wpm bare to 94 wpm with a two-sentence style), and retiming is capped, so
+    a take below the floor steps down the style ladder like a failed one would.
+    The fastest take is kept if every rung is slow.
+    """
     try:
         from google import genai
         from google.genai import types
@@ -209,6 +228,7 @@ def _gemini_tts(
         ),
     )
     last_error: Exception | None = None
+    best: tuple[float, Path] | None = None
     for attempt in range(attempts):
         # Shed style as attempts go on, so a direction the model won't take
         # doesn't cost the whole line.
@@ -217,7 +237,7 @@ def _gemini_tts(
             response = client.models.generate_content(model=model, contents=contents, config=config)
             audio = _inline_audio(response)
             if audio:
-                _write_pcm_wav(audio, output)
+                _write_tts_audio(audio, output)
                 overrun = _overrun_ratio(output, text)
                 if overrun is None or overrun <= MAX_TAKE_OVERRUN or attempt == attempts - 1:
                     if overrun is not None and overrun > MAX_TAKE_OVERRUN:
@@ -226,6 +246,36 @@ def _gemini_tts(
                             f"{attempts} attempts; using it anyway: {text[:50]!r}",
                             file=sys.stderr,
                         )
+                    wpm = _take_wpm(output, text)
+                    rung = min(attempt, len(prompts) - 1)
+                    leaked = _direction_leaked(output, text, contents)
+                    if leaked:
+                        # Rank a leaked take below any clean one, however slow.
+                        wpm = min(wpm or 0.0, 1.0)
+                    if leaked or (min_wpm and wpm is not None and wpm < min_wpm):
+                        if best is None or wpm > best[0]:
+                            best_path = output.with_name(f"{output.stem}-fastest.wav")
+                            output.replace(best_path)
+                            best = (wpm, best_path)
+                        if rung < len(prompts) - 1 and attempt < attempts - 1:
+                            reason = (
+                                "seems to read the style direction aloud"
+                                if leaked
+                                else f"read at {wpm:.0f} wpm, too slow to retime to pace"
+                            )
+                            print(
+                                f"[tts] Take {reason}; retrying with less style direction: "
+                                f"{text[:50]!r}",
+                                file=sys.stderr,
+                            )
+                            continue  # the next attempt takes the next rung, no back-off
+                        best[1].replace(output)
+                        return output
+                    if best is not None:
+                        if wpm is not None and wpm < best[0]:
+                            best[1].replace(output)
+                        else:
+                            best[1].unlink(missing_ok=True)
                     return output
                 # Far too long for the words in it: the model either repeated the
                 # line or read the style direction aloud. Both are unusable, and
@@ -283,6 +333,17 @@ def _retime_to_pace(take: Path, text: str, *, target_wpm: float) -> Path:
     return take
 
 
+def _take_wpm(take: Path, text: str) -> float | None:
+    words = len(text.split())
+    if words < 6:
+        return None  # too short for a rate to mean anything
+    try:
+        seconds = ffmpeg.probe_duration(take)
+    except Exception:
+        return None
+    return words / seconds * 60.0 if seconds > 0 else None
+
+
 def _overrun_ratio(take: Path, text: str) -> float | None:
     """How many times longer the take is than the words in it justify.
 
@@ -303,17 +364,47 @@ def _overrun_ratio(take: Path, text: str) -> float | None:
 
 
 def _style_ladder(text: str, style: str | None) -> list[str]:
-    """Progressively less-steered renditions of one line, most-styled first."""
+    """Progressively less-steered renditions of one line, most-styled first.
+
+    The direction rides in a bracketed tag on its own line, never as prose run
+    into the script. Written as "Warm narrator, measured pace: <line>", Gemini
+    3.8 TTS read the direction aloud on 14 of 24 takes of one film; as
+    "[Style: ...]" and a blank line it was never spoken in testing.
+    """
     if not style or not style.strip():
         return [text]
     direction = " ".join(style.split()).rstrip(":.")
-    ladder = [f"{direction}: {text}"]
+    ladder = [_styled(direction, text)]
     # First sentence only — usually the tone, minus the pacing and don't-dos.
     condensed = direction.split(". ")[0].strip()
     if condensed and condensed != direction:
-        ladder.append(f"{condensed}: {text}")
+        ladder.append(_styled(condensed, text))
     ladder.append(text)
     return ladder
+
+
+def _styled(direction: str, text: str) -> str:
+    return f"[Style: {direction}.]\n\n{text}"
+
+
+def _direction_leaked(take: Path, text: str, prompt: str) -> bool:
+    """Did the take read the style direction aloud?
+
+    Transcription can't be trusted to say: speech models tend to drop a spoken
+    "warm, calm narrator..." preamble as if it were an instruction to them. Length
+    can — a leaked take runs about as long as direction plus line would.
+    """
+    if prompt == text:
+        return False
+    direction_words = len(prompt.split()) - len(text.split())
+    if direction_words < 4:
+        return False
+    try:
+        actual = ffmpeg.probe_duration(take)
+    except Exception:
+        return False
+    line_only = len(text.split()) / WORDS_PER_SECOND + 0.6
+    return actual > line_only + 0.6 * direction_words / WORDS_PER_SECOND + 1.0
 
 
 def _is_rate_limit(error: Exception | None) -> bool:
@@ -326,7 +417,8 @@ def _is_rate_limit(error: Exception | None) -> bool:
     return "429" in text or "resource_exhausted" in text or "quota" in text or "rate limit" in text
 
 
-def _inline_audio(response: object) -> bytes | None:
+def _inline_audio(response: object) -> tuple[bytes, str] | None:
+    """The first audio part of a response, with its mime type."""
     candidates = getattr(response, "candidates", None) or []
     for candidate in candidates:
         content = getattr(candidate, "content", None)
@@ -334,8 +426,30 @@ def _inline_audio(response: object) -> bytes | None:
             inline = getattr(part, "inline_data", None)
             data = getattr(inline, "data", None)
             if data:
-                return data
+                return data, str(getattr(inline, "mime_type", "") or "")
     return None
+
+
+def _write_tts_audio(audio: tuple[bytes, str] | bytes, output: Path) -> None:
+    """Write a TTS response as a WAV, whatever container it came in.
+
+    Gemini 3.1 TTS answers with raw PCM (``audio/l16; rate=24000``), which needs
+    a header. Gemini 3.8 TTS answers with a complete WAV that carries a C2PA
+    provenance chunk ("Created by Google Generative AI", SynthID). Wrapping that
+    file in a second header turned its own header into a click at the start of
+    every take and the provenance chunk into a burst of noise at the end. A WAV
+    is written as it came, which also keeps its provenance.
+    """
+    data, mime = audio if isinstance(audio, tuple) else (audio, "")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        output.write_bytes(data)
+        return
+    rate = 24000
+    match = re.search(r"rate=(\d+)", mime)
+    if match:
+        rate = int(match.group(1))
+    _write_pcm_wav(data, output, sample_rate=rate)
 
 
 def _write_pcm_wav(data: bytes, output: Path, *, sample_rate: int = 24000) -> None:

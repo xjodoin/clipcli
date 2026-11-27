@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .models import BrollPrompt, SeedDanceVideo
 
-DEFAULT_OMNI_MODEL = "gemini-omni-flash-preview"
+DEFAULT_OMNI_MODEL = "gemini-omni-1.1-flash"
 
 # Omni takes an aspect ratio rather than free-form dimensions.
 _SUPPORTED_RATIOS = {"16:9", "9:16"}

@@ -51,8 +51,12 @@ class PromoOptions:
     transcript_path: Path | None = None
     plan_path: Path | None = None
     document_path: Path | None = None
-    analyze: bool = False
-    """Build (and cache) a shot map of the source first, and ground planning on it."""
+    analyze: bool | None = None
+    """Understand the source first (one Gemini 4 pass over picture and sound, cached) and
+    ground planning on it. None: on with the Gemini planner, off with local Gemma, which
+    should not upload the footage unless asked."""
+    understanding_model: str | None = None
+    """Model for that pass; None uses analyze.DEFAULT_UNDERSTANDING_MODEL."""
     video_planning: bool = True
     vo_provider: VoiceoverProvider = "gemini"
     vo_voice: str | None = None
@@ -215,14 +219,15 @@ def _load_or_plan(
         # embedded visuals (logos, banners) extracted as usable scene assets.
         document = load_document(options.document_path, media_dir=work_dir / "doc-media")
     analysis = None
-    if options.analyze:
+    analyze = options.analyze if options.analyze is not None else options.planner == "gemini"
+    if analyze:
         # A cached shot map grounds planning on real boundaries and honest
         # visual quality; losing it only loses the grounding, not the plan.
         try:
             from .analyze import analyze_video
 
             analysis = analyze_video(
-                source, work_dir, transcript=transcript, model=options.gemini_model
+                source, work_dir, transcript=transcript, model=options.understanding_model
             )
         except Exception as exc:
             print(
@@ -234,6 +239,9 @@ def _load_or_plan(
         # to the soundtrack on-device; no proxy upload needed. WhisperX text and
         # Gemma's own listening notes complement each other, so transcribe when
         # no transcript was supplied.
+        if transcript is None and analysis is not None:
+            # The understanding pass already heard the soundtrack.
+            transcript = analysis.as_transcript()
         if transcript is None:
             transcript = _transcribe_for_gemma(source, work_dir)
         return plan_promo_with_gemma(

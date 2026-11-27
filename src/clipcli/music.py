@@ -1,4 +1,4 @@
-"""Bespoke music beds from Lyria 3, via the Gemini API.
+"""Bespoke music beds from Lyria 3.5, via the Gemini API.
 
 `sound.find_music` searches Freesound for a licensed track, which is free but
 leaves the fit to luck and carries an attribution obligation. Lyria writes to the
@@ -11,6 +11,7 @@ edit, then handed back in the same `SoundAsset` shape `find_music` returns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from pathlib import Path
 from . import ffmpeg
 from .sound import SoundAsset, SoundCandidate
 
-DEFAULT_MUSIC_MODEL = "lyria-3-pro-preview"
+DEFAULT_MUSIC_MODEL = "lyria-3.5"
 
 # A bed that fights the narration is worse than no bed at all.
 UNDERSCORE_DIRECTION = (
@@ -54,13 +55,20 @@ def generate_music(
 
     model = model or os.environ.get("LYRIA_MODEL") or DEFAULT_MUSIC_MODEL
     output_dir.mkdir(parents=True, exist_ok=True)
-    raw = output_dir / "lyria-raw.mp3"
+    prompt = (
+        f"Create a complete {duration:g}-second instrumental underscore. "
+        f"{query.strip().rstrip('.')}. {UNDERSCORE_DIRECTION}"
+    )
+    # A new brief/model must never reuse an unrelated take or relabel its provenance.
+    signature = json.dumps({"model": model, "prompt": prompt}, sort_keys=True)
+    digest = hashlib.sha256(signature.encode()).hexdigest()[:20]
+    raw = output_dir / f"lyria-{digest}.mp3"
 
     if not raw.exists():
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
             model=model,
-            contents=f"{query.strip().rstrip('.')}. {UNDERSCORE_DIRECTION}",
+            contents=prompt,
             config=types.GenerateContentConfig(response_modalities=["AUDIO"]),
         )
         audio = _inline_audio(response)
@@ -74,7 +82,7 @@ def generate_music(
         source="lyria",
         id=model,
         title="Generated underscore",
-        author="Lyria 3",
+        author="Lyria",
         page_url="",
         preview_url="",
         license=f"Generated with {model}",
@@ -83,7 +91,11 @@ def generate_music(
     )
     metadata_path = output_dir / "music.json"
     metadata_path.write_text(
-        json.dumps({"model": model, "query": query, "prompt_direction": UNDERSCORE_DIRECTION}, indent=2)
+        json.dumps(
+            {"model": model, "query": query, "prompt_direction": UNDERSCORE_DIRECTION,
+             "prompt": prompt, "raw_file": raw.name, "duration": duration},
+            indent=2,
+        )
     )
     return SoundAsset(
         path=_fit_to_edit(raw, output_dir / "music.wav", duration=duration),

@@ -174,6 +174,191 @@ def render_scene(
     return output
 
 
+#: Finds the layout faults that are easy to miss in a moving render and obvious
+#: on a big screen. Runs against a scene's final frame.
+_LAYOUT_PROBE = r"""
+(() => {
+  const W = innerWidth, H = innerHeight, faults = [];
+  const label = (el) => {
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    if (el.classList.length) s += '.' + [...el.classList].join('.');
+    const text = (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 48);
+    return text ? `${s} "${text}"` : s;
+  };
+  const visible = (el) => {
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+  };
+  const flagged = new Set();
+  const report = (kind, el, detail) => {
+    for (let a = el.parentElement; a; a = a.parentElement) if (flagged.has(a)) return;
+    flagged.add(el);
+    faults.push({ kind, element: label(el), detail });
+  };
+  const all = [...document.querySelectorAll('.stage *')].filter(
+    (el) => !(el.closest('svg') && el.tagName.toLowerCase() !== 'svg') && visible(el));
+  // What actually shows: the box cut down by every clipping ancestor, so a
+  // zoomed screenshot inside a phone's glass is judged by the glass, not the zoom.
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    let { left, top, right, bottom } = r;
+    // Containers inside the scene only: the stage clips to the frame, which is the fault itself.
+    for (let a = el.parentElement; a && !a.classList.contains('stage'); a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (!['hidden', 'clip'].includes(cs.overflowX) && !['hidden', 'clip'].includes(cs.overflowY)) continue;
+      const b = a.getBoundingClientRect();
+      left = Math.max(left, b.left); top = Math.max(top, b.top);
+      right = Math.min(right, b.right); bottom = Math.min(bottom, b.bottom);
+    }
+    return { left, top, right, bottom };
+  };
+  // Footage is cropped on purpose (object-fit, a push-in): never a layout fault.
+  const media = (el) => ['img', 'video', 'canvas', 'picture'].includes(el.tagName.toLowerCase());
+  // A push-in: something scaled up on purpose, whose own layout box still fits.
+  const zoomed = (el, box) => {
+    const b = box.getBoundingClientRect();
+    for (let a = el; a && a !== box; a = a.parentElement)
+      if (getComputedStyle(a).transform !== 'none' && a.offsetWidth <= b.width + 2 && a.offsetHeight <= b.height + 2)
+        return true;
+    return false;
+  };
+  for (const el of all) {
+    const r = shown(el);
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    if (r.right > W + 1 || r.bottom > H + 1 || r.left < -1 || r.top < -1)
+      report('off-frame', el, `spans ${Math.round(r.left)},${Math.round(r.top)} to ${Math.round(r.right)},${Math.round(r.bottom)} in a ${W}x${H} frame`);
+  }
+  for (const el of all) {
+    const declared = parseFloat(el.style.width);
+    const r = el.getBoundingClientRect();
+    const zoom = parseFloat(getComputedStyle(el).zoom) || 1;
+    if (declared && r.width < declared * zoom - 4)
+      report('squeezed', el, `declared ${declared}px wide, laid out at ${Math.round(r.width)}px: its row is too full`);
+  }
+  for (const box of all) {
+    const cs = getComputedStyle(box);
+    if (!['hidden', 'clip'].includes(cs.overflowX) && !['hidden', 'clip'].includes(cs.overflowY)) continue;
+    const b = box.getBoundingClientRect();
+    for (const el of box.querySelectorAll('*')) {
+      if (el.closest('svg') && el.tagName.toLowerCase() !== 'svg') continue;
+      if (!visible(el) || flagged.has(el) || media(el) || zoomed(el, box)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.bottom > b.bottom + 2 || r.right > b.right + 2)
+        report('clipped', el, `cut off by ${label(box)}`);
+    }
+  }
+  for (const stage of document.querySelectorAll('.stage.captioned')) {
+    for (const el of stage.querySelectorAll('*')) {
+      if (!visible(el) || el.classList.contains('foot') || el.closest('.foot')) continue;
+      if (el.getBoundingClientRect().bottom > H - 200 + 1 && !flagged.has(el)) {
+        report('under-captions', el, 'reaches into the lower band burned-in key messages use');
+      }
+    }
+  }
+  return faults;
+})()
+"""
+
+#: Plays every animation to its end at once, so a screenshot shows the final frame.
+_FINISH_NOW = (
+    "<style>body.play *, body.play *::before, body.play *::after {"
+    "animation-delay: 0s !important; animation-duration: 0.001s !important;"
+    "animation-iteration-count: 1 !important; }</style>"
+)
+
+
+def check_scenes(
+    fragments: Sequence[Path],
+    output_dir: Path,
+    *,
+    css: Sequence[Path] = (),
+    size: tuple[int, int] = STAGE,
+    sheet: Path | None = None,
+) -> list[dict]:
+    """Final frame of each scene as a PNG, its layout faults, and a contact sheet.
+
+    Authoring a built film means many scenes whose layout only shows once every
+    element has animated in. Recording each to video to look at it costs a render
+    per scene; this lays them all out in seconds, and catches the faults a moving
+    render hides: content off the frame, a flex row squeezing a block below the
+    width it asked for, text cut off by its container, content under the captions.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        raise MotionUnavailable(
+            "Motion scenes need Playwright: pip install 'clipcli[motion]' "
+            "&& playwright install chromium"
+        ) from exc
+
+    sheets = [Path(sheet_path).expanduser().resolve().read_text(encoding="utf-8") for sheet_path in css]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    width, height = size
+    with sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(channel="chromium", args=["--hide-scrollbars"])
+        except Exception as exc:
+            raise MotionUnavailable(
+                "Chromium isn't installed for Playwright: playwright install chromium"
+            ) from exc
+        page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+        try:
+            for fragment in fragments:
+                fragment = Path(fragment).expanduser().resolve()
+                document = wrap_fragment(fragment.read_text(encoding="utf-8"), css=sheets, size=size)
+                document = document.replace("</head>", _FINISH_NOW + "\n</head>", 1)
+                # Beside the fragment, so its relative images resolve as in a render.
+                page_path = fragment.parent / f".clipcli-check-{fragment.stem}.html"
+                page_path.write_text(document, encoding="utf-8")
+                try:
+                    page.goto(page_path.as_uri(), wait_until="load", timeout=20_000)
+                    page.wait_for_function("window.__motionReady === true", timeout=10_000)
+                    page.evaluate("window.startScene()")
+                    page.wait_for_timeout(250)
+                    poster = output_dir / f"{fragment.stem}.png"
+                    page.screenshot(path=str(poster))
+                    faults = page.evaluate(_LAYOUT_PROBE)
+                finally:
+                    page_path.unlink(missing_ok=True)
+                results.append({"scene": str(fragment), "poster": str(poster), "faults": faults})
+        finally:
+            browser.close()
+    if sheet is not None and results:
+        _contact_sheet([Path(result["poster"]) for result in results], sheet)
+    return results
+
+
+def _contact_sheet(posters: list[Path], output: Path, *, columns: int = 4) -> Path:
+    """Tile posters with their file names, in order, so a sheet can be read back."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    inputs: list[str] = []
+    labelled: list[str] = []
+    for index, poster in enumerate(posters):
+        inputs += ["-i", str(poster)]
+        name = poster.stem.replace("'", "").replace(":", " ")
+        labelled.append(
+            f"[{index}:v]scale=640:360,drawbox=y=0:w=iw:h=34:color=black@0.7:t=fill,"
+            f"drawtext=text='{index + 1:02d} {name}':x=10:y=8:fontsize=20:fontcolor=white[t{index}]"
+        )
+    blank = len(posters) % columns
+    if blank:
+        for extra in range(columns - blank):
+            labelled.append(f"color=c=white:s=640x360:d=1[t{len(posters) + extra}]")
+    count = len(posters) + ((columns - blank) % columns)
+    rows = count // columns
+    graph = ";".join(labelled) + ";" + "".join(f"[t{i}]" for i in range(count)) + (
+        f"xstack=inputs={count}:layout="
+        + "|".join(f"{(i % columns) * 640}_{(i // columns) * 360}" for i in range(count))
+        + "[out]"
+    ) if count > 1 else ";".join(labelled).replace("[t0]", "[out]")
+    ffmpeg.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", graph, "-map", "[out]", "-frames:v", "1", str(output)])
+    del rows
+    return output
+
+
 def _convert(raw: Path, output: Path, *, trim: float, length: float, size: tuple[int, int]) -> Path:
     width, height = size
     ffmpeg.run(

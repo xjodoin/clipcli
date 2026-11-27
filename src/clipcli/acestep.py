@@ -91,6 +91,11 @@ def generate_music_acestep(
     """Compose an instrumental bed for `query`, at the length of the edit."""
     home = resolve_home(home)
     python = _interpreter(home)
+    # Absolute from here down. The CLI is run with `cwd` set to the ACE-Step
+    # checkout, so a caller's relative work directory — which is what a film's
+    # build script passes — would be resolved against the wrong root, both for
+    # the `-c` config path and for the `save_dir` written inside it.
+    output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     raw = output_dir / "acestep-raw.wav"
 

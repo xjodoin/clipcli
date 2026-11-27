@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-DEFAULT_IMAGE_MODEL = "gemini-3-pro-image"  # Nano Banana 2
+DEFAULT_IMAGE_MODEL = "gemini-3-pro-image"  # Nano Banana Pro
 
 LOGO_ENDPOINT = "https://logo.clearbit.com/{domain}?size=512&format=png"
 USER_AGENT = "clipcli/0.1 (+https://github.com/xjodoin/clipcli)"

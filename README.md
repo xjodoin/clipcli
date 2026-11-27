@@ -13,17 +13,17 @@ It is designed for creators and teams who want a practical, scriptable workflow 
 - Ground promo planning in a production document (`--doc` run of show / brief) and reuse its embedded images (logos, banners) as scene assets.
 - Build a video from a storyboard alone, with no source footage at all (`clipcli storyboard`): every scene brings its own asset — a screen recording, a still, a generated shot.
 - Make the footage too: `clipcli capture` records a running web app (real routes, scripted actions, a drawn cursor), and `clipcli motion` renders built scenes — diagrams, data flows, device mockups — from HTML against a bundled design kit.
-- Mix branded scene assets into montages: fetch real logos/images online, generate stills with Nano Banana 2 (Gemini image models), reuse local recordings, or generate animated shots with Gemini Omni Flash or SeedDance 2.0 (text- or image-to-video).
+- Mix branded scene assets into montages: fetch real logos/images online, generate stills with Nano Banana Pro (Gemini image models), reuse local recordings, or generate animated shots with Gemini Omni Flash or SeedDance 2.0 (text- or image-to-video).
 - Synthesize the voiceover with Gemini TTS (or macOS `say`) and cut scene lengths to the narration.
 - Direct generated shots with real shot grammar (subject / camera / lighting / style) under one plan-wide `visual_style`, so the montage cuts like one film.
 - Keep each generated scene's own soundtrack (Omni generates audio with the picture) loudness-matched and ducked under the narration, and snap scene cuts onto the music's beats.
 - Fall back to deterministic transcript-based clip planning when AI planning returns no clips.
-- Understand footage before planning: local shot detection plus a budgeted set of representative frames reviewed once by Gemini (`clipcli analyze`), yielding a cached shot map that grounds promo planning.
+- Understand footage before planning: one Gemini 4 pass that watches and listens to the whole video (`clipcli analyze`) — shots snapped to locally detected cuts, speech attributed to named speakers, the strongest moments — cached, and grounding both promo and clip planning.
 - Render vertical social clips with ffmpeg.
 - Auto-crop around the speaker with face detection.
 - Burn in ASS captions from word-level transcript timings.
 - Enhance rough speech audio with DeepFilterNet plus ffmpeg mastering.
-- Score a montage with a bespoke Lyria 3 underscore, or search Freesound for licensed music and sound beds; either is mixed with sidechain ducking.
+- Score a montage with a bespoke Lyria 3.5 underscore, or search Freesound for licensed music and sound beds; either is mixed with sidechain ducking.
 - Generate SeedDance 2.0 b-roll through fal.ai or Ark/Volcengine.
 - Reuse transcript and plan artifacts so expensive stages do not need to run every time.
 
@@ -54,17 +54,19 @@ outputs/my-video/
 
 ## Commands
 
-`clipcli` has eight subcommands. Run `clipcli <command> --help` for the full option list of any of them.
+`clipcli` has a dozen subcommands. Run `clipcli <command> --help` for the full option list of any of them.
 
 | Command | What it does |
 |---------|--------------|
 | `clipcli generate <video>` | Full short-form pipeline: transcribe → plan clips → render vertical clips with captions (optionally b-roll, audio enhancement, sound beds). |
-| `clipcli promo <video>` | Build a ~30–70s marketing montage: multi-shot edit, AI voiceover, on-screen key messages, music, end card. Supports `--doc` grounding, `--analyze` shot-map grounding, and scene assets (logos / generated stills / generated video). |
-| `clipcli analyze <video>` | Understand the footage: local shot detection, a budget of representative "carrier" frames, one Gemini pass → a cached shot map (boundaries, descriptions, on-screen text, visual scores). |
+| `clipcli promo <video>` | Build a ~30–70s marketing montage: multi-shot edit, AI voiceover, on-screen key messages, music, end card. Supports `--doc` grounding, video-understanding grounding (on by default), and scene assets (logos / generated stills / generated video). |
+| `clipcli analyze <video>` | Understand the footage in one Gemini 4 pass over picture and sound: shots (snapped to local cuts, with descriptions, on-screen text, visual scores), attributed speech, and the strongest moments, cached as `analysis.json`. |
 | `clipcli storyboard <plan.json>` | Build a video from a plan alone — no source footage. Every scene carries its own asset (local screen recording, still, generated shot, logo card). |
 | `clipcli still <prompt>` | Draw one still with Nano Banana — the seed frame a storyboard scene animates, or a background it shows. |
 | `clipcli motion <scene.html>` | Render a built scene — a system diagram, a data flow, a phone mockup — from HTML to video. |
 | `clipcli capture <shots.json>` | Record a running web app as footage: real routes, scripted actions, a cursor that moves like a hand. |
+| `clipcli motion-check <scenes...>` | Lay out every built scene's final frame in seconds, on a labelled contact sheet, and flag layout faults (off-frame, squeezed, clipped, under the captions). |
+| `clipcli critique <video>` | Gemini 4 watches and listens to a finished cut against its intended narration and files what is wrong (narration, forbidden terms, visuals, text, timing, audio) as review notes, scene by scene. |
 | `clipcli review <video>` | Watch a cut and speak notes at it; each one is filed with its timecode, the frame on screen, and the scene and source file that made it. |
 | `clipcli plan <transcript>` | Select and score clips from an existing transcript with Gemini (cloud) or Gemma 4 (`--planner gemma`, local MLX). |
 | `clipcli normalize-transcript <whisperx.json>` | Convert a raw WhisperX JSON into clipcli's transcript format. |
@@ -137,8 +139,8 @@ GOOGLE_API_KEY=
 HUGGING_FACE_TOKEN=
 
 # Optional model overrides; the defaults track the current generation.
-OMNI_MODEL=gemini-omni-flash-preview
-LYRIA_MODEL=lyria-3-pro-preview
+OMNI_MODEL=gemini-omni-1.1-flash
+LYRIA_MODEL=lyria-3.5
 
 # Only needed for --music-provider freesound
 FREESOUND_API_KEY=
@@ -197,7 +199,7 @@ The promo pipeline:
 2. Returns a promo plan: scenes with source timestamps, a voiceover line and an on-screen key message per scene, an end-card title/tagline, and a music search query.
 3. Synthesizes the voiceover per scene, then derives each scene's duration from its narration.
 4. Searches Freesound for an energetic, montage-length music track (ambient soundscapes are rejected), loudness-normalizes it, and mixes it under the voiceover with gentle sidechain ducking.
-5. Cuts the shots — or renders asset scenes (fetched logos, document images, Nano Banana 2 generations) — crossfades them, burns in key messages and the end card.
+5. Cuts the shots — or renders asset scenes (fetched logos, document images, Nano Banana Pro generations) — crossfades them, burns in key messages and the end card.
 
 Useful options:
 
@@ -213,19 +215,27 @@ clipcli promo input.mp4 --out outputs/promo \
   --music-volume 0.45
 ```
 
-### Shot-map grounding (`--analyze`)
+### Video understanding (`--analyze`)
 
-Planning from an uploaded proxy leaves shot selection entirely to the model's one viewing. `clipcli analyze` (or `promo --analyze`) builds a structured understanding of the footage first, inspired by [VideoScan](https://arxiv.org/abs/2503.09387)'s semantic-carrier approach — compress aggressively, keep a fixed budget, evict redundancy:
+Before planning, clipcli watches the source once. `clipcli analyze`, and `promo`/`generate` by default with the Gemini planner, sends a small proxy of the whole video **with its soundtrack** to Gemini 4 Hydrogen in one structured pass:
 
-1. **Shot detection, locally.** Frames are sampled at ~3 fps and consecutive HSV histograms compared; a correlation drop is a cut. No model, no upload.
-2. **Carrier frames within a budget.** Each shot contributes its midpoint frame (long shots one per ~6s). Over the `--frames` budget (default 32), the carrier most similar to its retained neighbour is evicted first — VideoScan's feature-duplication eviction — so redundancy goes and coverage stays, whether the video is 30 seconds or 30 minutes.
-3. **One review pass.** The surviving frames (small JPEGs, not the video) go to Gemini once with the detected boundaries and any transcript, returning a factual shot map: per-shot description, legible on-screen text, people present, and a 1–5 visual score for b-roll worthiness.
+1. **Shots.** Every shot end to end: a factual description, legible on-screen text, whether people are visible, and a 1–5 visual score for b-roll worthiness.
+2. **Speech.** Everything said, verbatim in the original language, attributed to speakers *by name* when the video introduces them or shows a lower third (otherwise S1, S2…).
+3. **Moments.** The strongest stretches for a cut, each with why it works.
 
-The result is cached as `analysis.json` (`work/analysis.json` under promo). With `--analyze`, the planner receives the shot map and is told to align scene starts with real boundaries and prefer high-scoring shots — grounding that also works with `--planner gemma` and with `--no-video-planning`, where nothing else has seen the footage.
+Two local checks keep it honest. Hard cuts are detected locally (HSV-histogram correlation at ~3 fps, no model), and any shot boundary the model places within 1s of one is snapped onto it. Anything placed past the end of the video is dropped or clamped. The output is enforced with a response schema, not just requested in the prompt.
+
+The planner (Gemini 4 Neon) receives this understanding and is told to favour the flagged moments, cut on mapped shot boundaries and sentence boundaries, and ground the voiceover in what was actually said. For promo, when no `--transcript` is given, the heard speech replaces a WhisperX run. `generate` still runs WhisperX, because burned-in captions need word timings.
+
+On a 6-minute French keynote, Hydrogen matched 13 of 15 hard cuts (15/15 after snapping) and named all seven speakers from their lower thirds. The previous planner model matched 5 and placed speech past the end of the video.
+
+The result is cached as `analysis.json` (`work/analysis.json` under `promo`/`generate`), keyed by model and method. Use `--no-analyze` to skip it. With `--planner gemma` it is off unless you pass `--analyze`, because the local planner exists so footage need not leave the machine. If the whole-video pass fails, it falls back to `--method frames`: a [VideoScan](https://arxiv.org/abs/2503.09387)-style budget of representative stills (`--frames`, default 32), most-redundant evicted first, reviewed without sound.
 
 ```bash
-clipcli analyze talk.mp4 -o outputs/analysis --frames 32   # inspect the map
-clipcli promo talk.mp4 --analyze                            # ground planning on it
+clipcli analyze talk.mp4 -o outputs/analysis                       # inspect shots, speech, moments
+clipcli plan transcript.json --analysis outputs/analysis/analysis.json   # plan clips grounded on it
+clipcli promo talk.mp4                                              # analyzes, then plans
+clipcli analyze talk.mp4 --model gemini-4-carbon --force            # slower, most accurate cuts
 ```
 
 ### Document grounding and scene assets
@@ -243,7 +253,7 @@ Plans may give any scene an `asset` instead of source footage:
 ```
 
 - `file` — a local image. **This is the recommended path for real partner logos:** drop the official files somewhere and reference them with `kind: file`, `fit: card`, and `card_color: 0xFFFFFF`. Animated/odd formats (`.gif`/`.webp`) are normalized to a still frame automatically.
-- `generate` — a still created with Nano Banana 2 (`gemini-3-pro-image`); fills the frame with a slow push-in. Needs `GEMINI_API_KEY`.
+- `generate` — a still created with Nano Banana Pro (`gemini-3-pro-image`); fills the frame with a slow push-in. Needs `GEMINI_API_KEY`.
 - `clip` — a video file you already have: a screen recording, stock footage, a previous render. Looped or trimmed to the scene and stripped of audio. `start` skips the head (screen captures often open on a blank frame) and `speed` retimes it, so a leisurely capture fits a tight shot. Scene lengths are set by narration, so a clip that looked long enough in the plan can come up short once the voiceover is measured; clipcli warns on stderr when a shot will loop rather than letting it restart on screen unannounced.
 - `video` — a generated shot, looped/trimmed to the scene, with any letterbox the generator padded on cropped off. Omni generates diegetic audio with the picture; the clip's own soundtrack is loudness-matched and mixed low under the narration alongside the music (set `mute: true` on the asset, or `--no-scene-audio` globally, to drop it). Set `image` to a still and the engine animates that exact frame (image-to-video). `--video-provider omni` (default) uses Gemini Omni Flash on your `GEMINI_API_KEY` (a content-filtered shot completes with a *text refusal instead of an error*, which clipcli reports as an empty result); `--video-provider seedance` uses SeedDance 2.0 and needs `FAL_KEY` or Ark credentials — see the b-roll section. If generation fails (exhausted balance, a timeout) and an `image` seed is set, the scene falls back to that still so the render still completes.
 - `url` — a direct image URL; `logo` — a best-effort logo lookup by website domain. Both depend on the remote host serving the file, so they are less reliable than `file`; prefer `file` when you have the asset.
@@ -404,6 +414,14 @@ Every color is a custom property on `:root`. A film overrides them — and adds 
 
 Take those values from the product's own theme tokens rather than picking them by eye: the film and the app should be the same design system, not two interpretations of it.
 
+To check every scene's layout without recording anything:
+
+```bash
+clipcli motion-check motion/scenes/*.html --css motion/brand.css
+```
+
+Each scene is played to its end at once and screenshotted, so a film's twenty scenes lay out in seconds on one labelled contact sheet. It also probes the layout for the faults a moving render hides and a big screen shows: content off the frame, a flex row squeezing a block below the width it declared (usually a connector label taking the room), text cut off by its container, content in the caption band. It exits non-zero when anything is flagged.
+
 To iterate on one scene without rebuilding the montage:
 
 ```bash
@@ -516,6 +534,25 @@ What makes it more than a comment box:
 - **Notes group by scene, not by time.** Five reactions to one diagram are one piece of work.
 - **A bad take is deletable** from the panel, and a typed note works when a mic doesn't. A failed transcription keeps the audio and says so rather than losing the take.
 
+### A machine pass first (`clipcli critique`)
+
+Before anyone watches, a model can catch the faults that are tedious to find by eye and ear:
+
+```bash
+clipcli critique outputs/film/promo.mp4 --forbid AlayaCare --brief notes/client.txt
+```
+
+Gemini 4 Hydrogen watches and listens to the whole cut in one pass, with each scene's intended narration from `promo-timing.json` beside it. It reports:
+
+- **narration**: missing, added or garbled words, a mispronounced name, a cut-off ending.
+- **terms**: a forbidden term, heard or shown on screen.
+- **visual**: what is on screen contradicts or lags the line.
+- **text**: on-screen text cut off, too small, misspelled, or inconsistent with the narration.
+- **timing**: dead air, a held frame, a cut that lands mid-word.
+- **audio**: music over the voice, level jumps between scenes.
+
+Each finding becomes a note in the same `feedback/` folder `clipcli review` writes, with its timecode, frame, severity, and the scene and source file. A re-run replaces the critique's own earlier notes and never touches a person's. A blocker makes the command exit with status 2.
+
 ## Render Modes
 
 The default mode is `vertical_auto`, which samples frames, detects faces, and picks a horizontal crop anchor automatically.
@@ -573,7 +610,7 @@ When you are not reusing an existing transcript, `--enhance-audio` also denoises
 
 Montage music comes from one of two places, chosen with `--music-provider`:
 
-- `lyria` (default) generates a bespoke instrumental underscore with Lyria 3 on your `GEMINI_API_KEY`, written to the plan's `music_query` plus a standing direction to stay out of the narration's way (no vocals, even dynamics, no competing hook). The piece is looped and faded to the edit's length, and a `music.json` records the model and prompt for licensing review.
+- `lyria` (default) generates a bespoke instrumental underscore with Lyria 3.5 on your `GEMINI_API_KEY`, written to the plan's `music_query` plus a standing direction to stay out of the narration's way (no vocals, even dynamics, no competing hook). The piece is looped and faded to the edit's length, and a `music.json` records the model and prompt for licensing review.
 - `freesound` searches Freesound for a Creative Commons track, filtered to CC-BY / CC0 (NonCommercial is excluded). Free and human-made, but the fit is luck-of-the-draw and CC-BY means you owe an attribution — the chosen track's title, author, page URL and licence are written to `work/music/*.json` so you can credit it.
 
 Either way `--music-volume` sets the level before ducking, and `--music-file` bypasses both with a track of your own.
@@ -713,8 +750,11 @@ Most-used options at a glance:
 | `--mode` | `generate`, `promo` | `vertical_auto` (default), `vertical_left/right`, `original`. |
 | `--language` | `promo` | Voiceover + key-message language (e.g. `fr-CA`, `en`). |
 | `--doc` | `promo` | Ground planning in a `.docx`/`.md`/`.txt`; extract its images as assets. |
-| `--analyze` | `promo` | Build (and cache) a shot map of the source first and ground planning on it. |
-| `--frames` | `analyze` | Carrier-frame budget uploaded for review (default 32); redundant frames are evicted first. |
+| `--analyze/--no-analyze` | `promo`, `generate` | Understand the source first (one cached Gemini 4 pass over picture and sound) and ground planning on it. Default: on with `--planner gemini`, off with `gemma`. |
+| `--understanding-model` | `promo`, `generate` | Model for that pass (default `gemini-4-hydrogen`). |
+| `--analysis` | `plan` | An `analysis.json` to ground clip planning on. |
+| `--method` | `analyze` | `video` (default): one pass over picture and sound. `frames`: carrier stills only. |
+| `--frames` | `analyze` | Carrier-frame budget for `--method frames` and the fallback (default 32); redundant frames are evicted first. |
 | `--plan` | `generate`, `promo` | Reuse/hand-edit a saved plan and skip planning. |
 | `--transcript` | `generate`, `promo` | Reuse a transcript and skip transcription. |
 | `--css` | `motion` | Project stylesheet layered over the motion kit; repeatable. |
@@ -765,3 +805,20 @@ The tests mock external providers and focus on command construction, parsing, fi
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Current cloud model defaults
+
+Verified November 2026 against the provider catalog and benchmarked on real footage:
+
+| Purpose | Default |
+| --- | --- |
+| Video understanding (`analyze`) | `gemini-4-hydrogen` |
+| Planning (clips and promo) | `gemini-4-neon` |
+| Image generation (Nano Banana Pro) | `gemini-3-pro-image` |
+| Narration | `gemini-3.8-flash-tts` |
+| Video generation | `gemini-omni-1.1-flash` |
+| Music generation | `lyria-3.5` |
+
+Music takes are cached by model and full prompt, including requested duration. Changing the brief, model, or duration generates a new take while retaining the old raw audio. The active take's provenance is recorded in `music.json`. Existing `OMNI_MODEL` and `LYRIA_MODEL` environment overrides take precedence over defaults.
+
+Provider reference: https://ai.google.dev/gemini-api/docs/models

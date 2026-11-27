@@ -58,7 +58,7 @@ def test_create_video_passes_prompt_and_ratio(monkeypatch) -> None:
     client = OmniClient(api_key="key")
     result = client.create_video(BrollPrompt(at=0.0, prompt="slow push in"), ratio="16:9")
 
-    assert captured["model"] == "gemini-omni-flash-preview"
+    assert captured["model"] == "gemini-omni-1.1-flash"
     assert captured["input"] == "slow push in"
     assert captured["response_format"] == {"type": "video", "aspect_ratio": "16:9"}
     assert result.status == "succeeded"
